@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""Web 入口：浏览器内输入抖音链接并提取文案。"""
+
+from __future__ import annotations
+
+import json
+import importlib.util
+import logging
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import unquote
+
+_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _reexec_with_venv_if_needed() -> None:
+    try:
+        import flask  # noqa: F401
+    except ImportError:
+        candidates = (
+            _ROOT / ".venv" / "Scripts" / "python.exe",
+            _ROOT / ".venv" / "bin" / "python",
+        )
+        for venv_python in candidates:
+            if venv_python.is_file():
+                os.execv(
+                    str(venv_python),
+                    [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+                )
+        print(
+            "缺少依赖。请先激活项目 .venv 并执行 pip install -r requirements.txt。",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+
+_reexec_with_venv_if_needed()
+
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+import requests
+from flask import (
+    Flask,
+    Response,
+    abort,
+    g,
+    jsonify,
+    make_response,
+    render_template,
+    request,
+    send_from_directory,
+    url_for,
+)
+
+from script.config import Settings
+from script.audio_extractor import FFmpegNotFoundError, ensure_ffmpeg
+from script.douyin_resolver import resolve_douyin_share
+from script.errors import PipelineStageError
+from script.extractors.browser import PersistentBrowserExtractor
+from script.observability import configure_logging, reset_request_id, set_request_id
+from script.paths import OUTPUT_DIR
+from script.pipeline import process_douyin_share
+
+LOG_PATH = configure_logging(_ROOT / "logs")
+LOGGER = logging.getLogger(__name__)
+app = Flask(__name__, template_folder="templates")
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+
+WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v2", "large-v3"]
+TRANSCRIPTION_MODES = {"auto", "ocr", "asr"}
+
+
+@app.before_request
+def _request_started() -> None:
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    g.request_id = request_id
+    g.request_started_at = time.perf_counter()
+    g.request_id_token = set_request_id(request_id)
+    LOGGER.info(
+        "http.request.started",
+        extra={
+            "event": "request.started",
+            "method": request.method,
+            "path": request.path,
+        },
+    )
+
+
+@app.after_request
+def _request_finished(response: Response) -> Response:
+    response.headers["X-Request-ID"] = getattr(g, "request_id", "-")
+    started = getattr(g, "request_started_at", time.perf_counter())
+    LOGGER.info(
+        "http.request.completed",
+        extra={
+            "event": "request.completed",
+            "method": request.method,
+            "path": request.path,
+            "status": response.status_code,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+        },
+    )
+    token = getattr(g, "request_id_token", None)
+    if token is not None:
+        reset_request_id(token)
+    return response
+
+
+def _api_error(exc: Exception, *, status: int, default_stage: str):
+    request_id = getattr(g, "request_id", uuid.uuid4().hex[:12])
+    if isinstance(exc, PipelineStageError):
+        pipeline_error = exc
+    else:
+        pipeline_error = PipelineStageError(
+            stage=default_stage,
+            code="INTERNAL_ERROR",
+            message=str(exc) or "后端处理失败",
+            details={"exception_type": type(exc).__name__},
+        )
+    LOGGER.exception(
+        "http.request.failed",
+        extra={
+            "event": "request.failed",
+            "stage": pipeline_error.stage,
+            "error_code": pipeline_error.code,
+            "status": status,
+            "retryable": pipeline_error.retryable,
+        },
+    )
+    return jsonify(pipeline_error.to_payload(request_id)), status
+
+
+def _validation_error(message: str):
+    error = PipelineStageError(
+        stage="request",
+        code="INVALID_INPUT",
+        message=message,
+    )
+    LOGGER.warning(
+        "http.request.rejected",
+        extra={
+            "event": "request.rejected",
+            "stage": error.stage,
+            "error_code": error.code,
+            "status": 400,
+        },
+    )
+    return jsonify(error.to_payload(getattr(g, "request_id", "-"))), 400
+
+
+def _read_transcript(out_dir: Path) -> str:
+    path = out_dir / "transcript.txt"
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8")
+    marker = "--- 文案 ---"
+    if marker in text:
+        return text.split(marker, 1)[1].strip()
+    return text.strip()
+
+
+def _list_images(out_dir: Path) -> list[str]:
+    images_dir = out_dir / "images"
+    if not images_dir.is_dir():
+        return []
+    rel = out_dir.relative_to(OUTPUT_DIR)
+    files = sorted(images_dir.glob("*"))
+    return [
+        url_for("serve_output", subpath=f"{rel.as_posix()}/images/{f.name}")
+        for f in files
+        if f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+    ]
+
+
+def _meta_payload(meta) -> dict:
+    return {
+        "success": True,
+        "video_id": meta.aweme_id,
+        "aweme_id": meta.aweme_id,
+        "title": meta.title,
+        "author": meta.author,
+        "content_type": meta.content_type,
+        "aweme_type": meta.aweme_type,
+        "download_url": meta.download_url,
+        "cover_url": meta.cover_url,
+        "image_urls": meta.image_urls,
+        "image_count": len(meta.image_urls),
+        "source_url": meta.source_url,
+    }
+
+
+def _discovery_item(meta) -> dict:
+    return {
+        "video_id": meta.aweme_id,
+        "aweme_id": meta.aweme_id,
+        "title": meta.title,
+        "author": meta.author,
+        "content_type": meta.content_type,
+        "source_url": meta.source_url,
+        "cover_url": meta.cover_url,
+    }
+
+
+def _render_index_page(*, result=None, error=None):
+    return render_template(
+        "index.html",
+        models=WHISPER_MODELS,
+        default_model="small",
+        result=result,
+        error=error,
+    )
+
+
+@app.route("/", methods=["GET", "POST"])
+def index():
+    """GET 渲染 SPA；POST 兼容旧版表单或缓存页面提交到 / 的情况。"""
+    if request.method == "GET":
+        resp = make_response(_render_index_page())
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        return resp
+
+    # 旧表单字段 share_text / model
+    share_text = (request.form.get("share_text") or request.form.get("url") or "").strip()
+    if not share_text and request.is_json:
+        data = request.get_json(silent=True) or {}
+        share_text = (data.get("url") or data.get("share_text") or "").strip()
+
+    if not share_text:
+        return _render_index_page(error="请输入抖音分享链接或分享文案"), 400
+
+    model = request.form.get("model") or "small"
+    if model not in WHISPER_MODELS:
+        model = "small"
+
+    try:
+        out_dir = process_douyin_share(
+            share_text,
+            settings=Settings(output_dir=OUTPUT_DIR, whisper_model=model),
+        )
+        meta_path = out_dir / "meta.json"
+        meta = {}
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        rel = out_dir.relative_to(OUTPUT_DIR).as_posix()
+        result = {
+            "content_type": meta.get("content_type", "video"),
+            "aweme_id": meta.get("aweme_id", ""),
+            "title": meta.get("title", ""),
+            "author": meta.get("author", ""),
+            "out_dir": str(out_dir.resolve()),
+            "rel_dir": rel,
+            "transcript": _read_transcript(out_dir),
+            "images": _list_images(out_dir),
+        }
+        return _render_index_page(result=result)
+    except Exception as e:
+        LOGGER.exception("web.form.failed", extra={"event": "form.failed"})
+        return _render_index_page(error=str(e)), 500
+
+
+@app.route("/api/health")
+def api_health():
+    """服务存活检查；同时暴露流水线依赖状态但保留原字段。"""
+    try:
+        ffmpeg_path = ensure_ffmpeg()
+    except FFmpegNotFoundError:
+        ffmpeg_path = None
+    try:
+        import faster_whisper  # noqa: F401
+
+        whisper_available = True
+    except ImportError:
+        whisper_available = False
+    ocr_available = (
+        importlib.util.find_spec("rapidocr") is not None
+        and importlib.util.find_spec("onnxruntime") is not None
+    )
+    browser = PersistentBrowserExtractor.from_environment()
+    browser_dependency = importlib.util.find_spec("playwright") is not None
+    login_marker = browser.profile_dir / "login-state.json"
+    return jsonify(
+        {
+            "success": True,
+            "service_id": "yue-douyin-knowledge-backend",
+            "service_version": "1.0.0",
+            "api_key_configured": True,
+            "engine": "local",
+            "whisper": "faster-whisper",
+            "models": WHISPER_MODELS,
+            "transcription_modes": sorted(TRANSCRIPTION_MODES),
+            "pipeline_ready": bool(ffmpeg_path and whisper_available),
+            "checks": {
+                "ffmpeg": {"available": bool(ffmpeg_path), "path": ffmpeg_path},
+                "faster_whisper": {"available": whisper_available},
+                "rapidocr": {"available": ocr_available, "engine": "onnxruntime"},
+                "douyin_browser": {
+                    "available": browser_dependency,
+                    "enabled": browser.enabled,
+                    "channel": browser.channel,
+                    "headless": browser.headless,
+                    "profile_dir": str(browser.profile_dir.resolve()),
+                    "login_initialized": login_marker.is_file(),
+                },
+            },
+            "log_file": str(LOG_PATH.resolve()),
+        }
+    )
+
+
+@app.route("/api/video/info", methods=["POST"])
+def api_video_info():
+    data = request.get_json(silent=True) or {}
+    share_text = (data.get("url") or "").strip()
+    if not share_text:
+        return _validation_error("请输入分享链接")
+    try:
+        meta = resolve_douyin_share(share_text)
+        return jsonify(_meta_payload(meta))
+    except Exception as e:
+        wrapped = PipelineStageError(
+            stage="resolve",
+            code=str(getattr(e, "code", "DOUYIN_RESOLVE_FAILED")),
+            message=str(e) or "抖音解析失败",
+            retryable=True,
+            details={
+                "exception_type": type(e).__name__,
+                **(
+                    {"attempts": getattr(e, "attempts")}
+                    if getattr(e, "attempts", None)
+                    else {}
+                ),
+            },
+        )
+        return _api_error(wrapped, status=400, default_stage="resolve")
+
+
+@app.route("/api/video/search", methods=["POST"])
+def api_video_search():
+    data = request.get_json(silent=True) or {}
+    query = str(data.get("query") or "").strip()
+    if not query:
+        return _validation_error("请输入搜索关键词")
+    try:
+        limit = max(1, min(int(data.get("limit") or 20), 30))
+    except (TypeError, ValueError):
+        return _validation_error("limit 必须是 1 到 30 的整数")
+    try:
+        items = PersistentBrowserExtractor.from_environment().discover_search(
+            query,
+            limit=limit,
+        )
+        return jsonify(
+            {
+                "success": True,
+                "query": query,
+                "count": len(items),
+                "items": [_discovery_item(item) for item in items],
+            }
+        )
+    except Exception as exc:
+        error = PipelineStageError(
+            stage="discovery",
+            code=str(getattr(exc, "code", "DOUYIN_SEARCH_FAILED")),
+            message=str(exc) or "抖音关键词搜索失败",
+            retryable=True,
+        )
+        return _api_error(error, status=500, default_stage="discovery")
+
+
+@app.route("/api/video/related", methods=["POST"])
+def api_video_related():
+    data = request.get_json(silent=True) or {}
+    share_text = str(data.get("url") or "").strip()
+    if not share_text:
+        return _validation_error("请输入来源视频链接")
+    try:
+        limit = max(1, min(int(data.get("limit") or 20), 30))
+    except (TypeError, ValueError):
+        return _validation_error("limit 必须是 1 到 30 的整数")
+    try:
+        items = PersistentBrowserExtractor.from_environment().discover_related(
+            share_text,
+            limit=limit,
+        )
+        return jsonify(
+            {
+                "success": True,
+                "source_url": share_text,
+                "count": len(items),
+                "items": [_discovery_item(item) for item in items],
+            }
+        )
+    except Exception as exc:
+        error = PipelineStageError(
+            stage="discovery",
+            code=str(getattr(exc, "code", "DOUYIN_RELATED_FAILED")),
+            message=str(exc) or "抖音相关推荐获取失败",
+            retryable=True,
+        )
+        return _api_error(error, status=500, default_stage="discovery")
+
+
+@app.route("/api/video/extract", methods=["POST"])
+def api_video_extract():
+    data = request.get_json(silent=True) or {}
+    share_text = (data.get("url") or "").strip()
+    model = data.get("model") or "small"
+    if model not in WHISPER_MODELS:
+        model = "small"
+    skip_transcribe = bool(
+        data.get("skip_transcribe") or data.get("mode") == "video_only"
+    )
+    keep_media = bool(data.get("keep_media"))
+    transcription_mode = str(data.get("transcript_mode") or "auto").strip().lower()
+    if transcription_mode not in TRANSCRIPTION_MODES:
+        return _validation_error("transcript_mode 必须是 auto、ocr 或 asr")
+    if not share_text:
+        return _validation_error("请输入分享链接")
+    try:
+        out_dir = process_douyin_share(
+            share_text,
+            settings=Settings(
+                output_dir=OUTPUT_DIR,
+                whisper_model=model,
+                transcription_mode=transcription_mode,
+                skip_transcribe=skip_transcribe,
+                keep_media=keep_media,
+            ),
+        )
+        meta_path = out_dir / "meta.json"
+        meta = {}
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+        video_dl = ""
+        if meta.get("content_type") == "video":
+            dl_path = out_dir / "download_url.txt"
+            if dl_path.exists():
+                video_dl = dl_path.read_text(encoding="utf-8").strip()
+            elif meta.get("download_url"):
+                video_dl = meta["download_url"]
+
+        return jsonify(
+            {
+                "success": True,
+                "video_id": meta.get("aweme_id", ""),
+                "title": meta.get("title", ""),
+                "author": meta.get("author", ""),
+                "content_type": meta.get("content_type", "video"),
+                "download_url": video_dl,
+                "text": _read_transcript(out_dir),
+                "transcript_source": meta.get("transcript_source"),
+                "out_dir": str(out_dir.resolve()),
+                "images": _list_images(out_dir),
+            }
+        )
+    except Exception as e:
+        return _api_error(e, status=500, default_stage="unknown")
+
+
+@app.route("/api/video/download")
+def api_video_download():
+    """代理下载无水印视频直链。"""
+    raw_url = request.args.get("url", "")
+    filename = request.args.get("filename", "video.mp4")
+    if not raw_url:
+        abort(400)
+    safe_name = Path(filename).name
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+            "AppleWebKit/605.1.15"
+        ),
+        "Referer": "https://www.iesdouyin.com/",
+    }
+    upstream = requests.get(raw_url, headers=headers, stream=True, timeout=120)
+    upstream.raise_for_status()
+
+    def generate():
+        for chunk in upstream.iter_content(chunk_size=1024 * 256):
+            if chunk:
+                yield chunk
+
+    resp = Response(generate(), content_type="video/mp4")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    return resp
+
+
+@app.route("/files/<path:subpath>")
+def serve_output(subpath: str):
+    """预览已下载的图片、视频等资源。"""
+    subpath = unquote(subpath)
+    target = (OUTPUT_DIR / subpath).resolve()
+    root = OUTPUT_DIR.resolve()
+    if not str(target).startswith(str(root)) or not target.is_file():
+        abort(404)
+    return send_from_directory(target.parent, target.name)
+
+
+if __name__ == "__main__":
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    port = int(os.environ.get("PORT", "5050"))
+    debug = os.environ.get("FLASK_DEBUG", "").strip().lower() in {"1", "true", "yes"}
+    print(f"打开浏览器访问: http://127.0.0.1:{port}")
+    app.run(host="127.0.0.1", port=port, debug=debug, use_reloader=debug)
