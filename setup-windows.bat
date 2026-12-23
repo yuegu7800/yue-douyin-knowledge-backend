@@ -25,12 +25,11 @@ if errorlevel 1 exit /b 1
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 exit /b 1
 
-where ffmpeg >nul 2>nul
+".venv\Scripts\python.exe" -m script.requirements_check --install
 if errorlevel 1 (
   echo.
-  echo 未找到 FFmpeg。请执行：winget install --id Gyan.FFmpeg -e
-) else (
-  echo.
-  echo 依赖安装完成。可使用月启动器或双击 run-web.bat。
+  echo 请按上面的提示检查依赖。修复后运行 check-setup.bat。
+  exit /b 1
 )
+echo 依赖安装完成。双击 run-web.bat，保持窗口开启。
 endlocal

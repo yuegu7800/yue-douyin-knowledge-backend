@@ -104,7 +104,7 @@ def install(vault: Path, source: Path, *, backup_root: Path | None = None) -> di
     complete = installed and all(before(target / name) for name in ASSETS)
     if not complete or (offered and installed and offered > installed):
         if not offered or (installed and offered < installed):
-            raise ValueError("缺少可用的插件文件。请在社区插件市场安装 Yue Douyin Knowledge 或先构建插件。")
+            raise ValueError("缺少可用的插件文件。请在社区插件市场安装 Source Scout（原 Yue Douyin Knowledge） 或先构建插件。")
         for name in ASSETS:
             data = (source / name).read_bytes()
             if not data:

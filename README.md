@@ -1,27 +1,31 @@
-<picture><source media="(prefers-color-scheme: dark)" srcset="./docs/images/yue-night.jpg"><img src="./docs/images/yue-day.jpg" width="100%" alt="月 · 本地提取服务｜从画面读字幕，从声音听出一字之差。"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="./docs/images/scout-dark.jpg"><img src="./docs/images/scout-light.jpg" width="100%" alt="探知 Source Scout · 粘贴抖音链接，或按关键词找视频。筛选后批量提取，保存有出处的 Obsidian 笔记。"></picture>
 
-<p align="center"><strong><a href="https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.1.0/yue-douyin-knowledge-backend-1.1.0.zip">下载 1.1.0</a> · <a href="https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/tag/1.1.0">更新说明</a> · <a href="https://github.com/yuegu7800/yue-douyin-knowledge">插件主页</a></strong> · <a href="https://community.obsidian.md/plugins/yue-douyin-knowledge">安装插件</a> · <a href="./NOTICE.md">授权</a></p>
+**探知 · Source Scout 的本地服务**。配合 [Obsidian 插件](https://github.com/yuegu7800/yue-douyin-knowledge)，按关键词查找抖音作品，处理分享链接，提取有时间点的字幕、语音转写和按页排列的图文。[先看操作演示](https://yuegu7800.github.io/yue-douyin-knowledge/#tour)。
 
-**Yue Douyin Knowledge 的配套服务** 在本机识别字幕和语音，按页提取图文。浏览旧笔记、写摘录、对读和生成白板只需安装插件。需要从分享链接提取内容时，再启动本服务。
+**[下载 Windows 服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.2.0/yue-douyin-knowledge-backend-1.2.0.zip)** · [本次更新](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/tag/1.2.0) · [安装插件](https://community.obsidian.md/plugins/yue-douyin-knowledge) · [来源及授权](NOTICE.md)
 
-![第 4.5 秒，画面显示日记，语音说的是笔记](./docs/images/one-word.png)
+先启动服务，再到探知的「收集」粘贴分享链接，或在「发现」输入关键词查找。选中作品后再提取。在线查询需要 Chrome，可能遇到本人验证或空结果。只在库里读写、导入字幕文件无需启动服务。
 
-[下载 12.6 秒短片](https://github.com/yuegu7800/yue-douyin-knowledge/raw/1.1.0/examples/three-seconds/%E6%A0%A1%E5%AF%B9%E7%BB%83%E4%B9%A0/%E6%9C%88%E5%85%89%E5%92%8C%E6%97%A5%E5%87%BA.mp4) · [下载可离线校对的体验库](https://github.com/yuegu7800/yue-douyin-knowledge/releases/download/1.1.0/yue-demo-1.1.0.zip)
+The companion for [Source Scout](https://github.com/yuegu7800/yue-douyin-knowledge) supports Douyin search, caption and speech extraction, and ordered image posts. On Windows install 64-bit Python 3.11+, FFmpeg and Chrome, extract the service ZIP, run `setup-windows.bat` once, then start `run-web.bat` and keep it running. Use `http://127.0.0.1:5051` in the plugin.
 
-The local companion for [Yue Douyin Knowledge](https://github.com/yuegu7800/yue-douyin-knowledge) returns timestamped captions, speech, image pages and optional comparison results. Windows users can install 64-bit Python 3.11+ and FFmpeg, extract the [service ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.1.0/yue-douyin-knowledge-backend-1.1.0.zip), run `setup-windows.bat`, then start `run-web.bat`. The plugin connects to `http://127.0.0.1:5051` by default.
+## 1.2.0 有哪些变化
+
+- 列出搜索结果时优先使用作品编号、标题和作者。搜索结果不含播放地址时也能展示，选好后再提取。修复分享页含多个作品时可能选错内容的问题。
+- 抖音需要本人验证时，在探知的「发现」页点「在专用浏览器查找」。在弹出的官方页面完成验证。约两分钟内获得的结果会回到面板，关闭窗口即可结束。专用浏览器资料会保留在本机。平台仍可能不返回结果。
+- 双击 `check-setup.bat` 离线查看依赖、FFmpeg 和浏览器状态。缺少 Chrome 时可安装 Chrome，或将环境变量 `DOUYIN_BROWSER_CHANNEL` 设为 `msedge` 后重启服务以使用已安装的 Edge。
 
 ## Windows 快速开始
 
-1. 准备 64 位 Python 3.11 或更高版本，包含 `py` 启动器。本次测试使用 Python 3.13。安装 [FFmpeg](https://ffmpeg.org/) 后重新打开终端。也可以使用 `winget install --id Gyan.FFmpeg -e`。
-2. [下载服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.1.0/yue-douyin-knowledge-backend-1.1.0.zip) 并解压到新目录。运行 `setup-windows.bat` 创建虚拟环境并安装依赖。首次使用语音模型时可能需要联网下载。
-3. 在 Obsidian 的当前库安装并启用 [Yue Douyin Knowledge](https://community.obsidian.md/plugins/yue-douyin-knowledge)。双击 **run-web.bat**，保持终端运行。按 `Ctrl + P` 搜「抖音」，在面板右上角检查连接、服务版本和依赖。
+1. 准备 64 位 Python 3.11 或更高版本，包含 `py` 启动器。搜索建议安装 Google Chrome。安装 [FFmpeg](https://ffmpeg.org/) 后重新打开终端。也可以使用 `winget install --id Gyan.FFmpeg -e`。
+2. [下载服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.2.0/yue-douyin-knowledge-backend-1.2.0.zip) 并解压到新目录。运行 `setup-windows.bat` 创建虚拟环境并安装依赖。首次使用语音模型时可能需要联网下载。
+3. 在 Obsidian 的当前库安装并启用 [Source Scout](https://community.obsidian.md/plugins/yue-douyin-knowledge)。双击 **run-web.bat**，保持终端运行。按 `Ctrl + P` 搜「抖音」，在面板右上角检查连接、服务版本和依赖。
 4. 从旧版升级时先停止自己运行的旧服务。保留旧目录和设置，确认插件与新服务使用相同的端口。旧版可能仍指向 `5050`。
 
 ### 可选的多库启动器
 
 通过 Windows PowerShell 运行 `.\launch-yue-douyin-knowledge.ps1`，选择目标库，点「开始收集」或「回看笔记」。后者不会启动提取进程。
 
-如果目标库尚未安装插件，解压[插件安装包](https://github.com/yuegu7800/yue-douyin-knowledge/releases/download/1.1.0/yue-douyin-knowledge-1.1.0.zip)，将两个文件夹并排放置。若已通过社区插件安装，保留库内的插件目录即可。
+如果目标库尚未安装插件，解压[插件安装包](https://github.com/yuegu7800/yue-douyin-knowledge/releases/download/1.2.0/yue-douyin-knowledge-1.2.0.zip)，将两个文件夹并排放置。若已通过社区插件安装，保留库内的插件目录即可。
 
 ```text
 安装目录/
@@ -101,7 +105,7 @@ python -m unittest discover -s tests
 | GET | `/api/health` | 服务标识、版本、支持模式、依赖状态。不会预载语音模型 |
 | POST | `/api/video/info` | `url`，返回作品编号与元数据 |
 | POST | `/api/video/extract` | `url`、`model`、`transcript_mode`、可选 `hotwords`、`keep_media`。返回 `text`、`segments`、`review`、`images` 和作品信息 |
-| POST | `/api/video/search` | `query`、`limit`，返回 `items` |
+| POST | `/api/video/search` | `query`、`limit`，返回 `items`，可含时长与封面。专用窗口只能由本机用户主动发起 |
 | POST | `/api/video/related` | `url`、`limit`，返回 `items` |
 | GET | `/files/<path>` | 读取服务输出目录内的结果 |
 
@@ -115,6 +119,8 @@ python -m unittest discover -s tests
 ## 数据与许可
 
 结果保存在 `output/<作品ID>_<标题>/`。文案、时间段、元数据、图片和部分来源链接会留在本机。插件默认请求 `keep_media=false`，临时音视频用后清理。命令行 `--keep-media` 或视频单独导出会保留媒体。常规提取不会删除之前主动导出的独立文件。服务侧图文缓存与是否将图片写入库是两项独立行为。
+
+在浏览器打开服务自带的网页时，页面还会从 Tailwind、jsDelivr 和 Google Fonts 加载样式、脚本与字体。使用 Obsidian 插件无须打开这个网页。
 
 本地服务没有公共网络的访问控制，不要暴露到公网。日志、备份、输出、专用浏览器资料、虚拟环境、模型和个人配置不属于源码发布内容。语音和 OCR 在本地进行，不要求付费 AI API。解析和搜索会连接抖音和相关媒体主机。
 

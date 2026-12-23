@@ -244,6 +244,7 @@ def _discovery_item(meta) -> dict:
         "content_type": meta.content_type,
         "source_url": meta.source_url,
         "cover_url": meta.cover_url,
+        "duration_seconds": meta.duration_seconds,
     }
 
 
@@ -323,24 +324,29 @@ def api_health():
     )
     browser = PersistentBrowserExtractor.from_environment()
     browser_dependency = importlib.util.find_spec("playwright") is not None
+    from script.requirements_check import browser_present
+    browser_installed = browser_present(browser.channel)
     login_marker = browser.profile_dir / "login-state.json"
     return jsonify(
         {
             "success": True,
             "service_id": "yue-douyin-knowledge-backend",
-            "service_version": "1.1.0",
+            "service_version": "1.2.0",
             "api_key_configured": True,
             "engine": "local",
             "whisper": "faster-whisper",
             "models": WHISPER_MODELS,
             "transcription_modes": sorted(TRANSCRIPTION_MODES),
             "pipeline_ready": bool(ffmpeg_path and whisper_available),
+            "interactive_search": True,
             "checks": {
                 "ffmpeg": {"available": bool(ffmpeg_path), "path": ffmpeg_path},
                 "faster_whisper": {"available": whisper_available},
                 "rapidocr": {"available": ocr_available, "engine": "onnxruntime"},
                 "douyin_browser": {
-                    "available": browser_dependency,
+                    "available": browser_dependency and browser_installed is not False,
+                    "installed": browser_installed,
+                    "playwright": browser_dependency,
                     "enabled": browser.enabled,
                     "channel": browser.channel,
                     "headless": browser.headless,
@@ -385,14 +391,26 @@ def api_video_search():
     query = data["query"].strip() if isinstance(data.get("query"), str) else ""
     if not query:
         return _validation_error("请输入搜索关键词")
+    if len(query) > 120 or query in {".", ".."}:
+        return _validation_error("请填写不超过 120 字的搜索主题")
     try:
         limit = max(1, min(int(data.get("limit") or 20), 30))
     except (TypeError, ValueError):
         return _validation_error("limit 必须是 1 到 30 的整数")
+    interactive = data.get("interactive", False)
+    if not isinstance(interactive, bool):
+        return _validation_error("interactive 必须为布尔值")
+    if interactive and (
+        request.remote_addr not in {"127.0.0.1", "::1"}
+        or request.headers.get("X-Source-Scout-Window") != "open"
+        or request.headers.get("Origin") not in (None, "app://obsidian.md")
+    ):
+        return _validation_error("请在本机探知面板中手动开启查找窗口")
     try:
         items = PersistentBrowserExtractor.from_environment().discover_search(
             query,
             limit=limit,
+            interactive=interactive,
         )
         return jsonify(
             {
@@ -415,6 +433,8 @@ def api_video_search():
 def _discovery_status(error: PipelineStageError) -> int:
     if error.code in {"DOUYIN_VERIFICATION_REQUIRED", "DOUYIN_BROWSER_LOGIN_REQUIRED"}:
         return 403
+    if error.code in {"DOUYIN_BROWSER_BUSY", "DOUYIN_BROWSER_DISABLED", "DOUYIN_BROWSER_LAUNCH_FAILED"}:
+        return 503
     if "TIMEOUT" in error.code:
         return 504
     return 500

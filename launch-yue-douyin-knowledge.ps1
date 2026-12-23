@@ -17,7 +17,7 @@ trap {
         Add-Type -AssemblyName System.Windows.Forms
         [System.Windows.Forms.MessageBox]::Show(
             $message,
-            "月 · 抖音知识库启动失败",
+            "探知 · Source Scout 启动失败",
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error
         ) | Out-Null
@@ -80,7 +80,7 @@ function Select-ObsidianVault([array]$Vaults) {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = "月 · 抖音知识库"
+    $form.Text = "探知 · Source Scout"
     $form.StartPosition = "CenterScreen"
     $form.ClientSize = New-Object System.Drawing.Size(630, 231)
     $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96,96)
@@ -94,7 +94,7 @@ function Select-ObsidianVault([array]$Vaults) {
     $ink = [System.Drawing.Color]::FromArgb(22,108,96)
 
     $label = New-Object System.Windows.Forms.Label
-    $label.Text = "在哪个库里打开月？"
+    $label.Text = "在哪个库里打开探知？"
     $label.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 14, [System.Drawing.FontStyle]::Bold)
     $label.ForeColor = $ink
     $label.AutoSize = $true
@@ -120,7 +120,7 @@ function Select-ObsidianVault([array]$Vaults) {
     $detail.Location = New-Object System.Drawing.Point(22, 105)
     $detail.Size = New-Object System.Drawing.Size(589, 48)
     $detail.ForeColor = [System.Drawing.Color]::FromArgb(71,85,83)
-    $detail.Text = "只在所选库中安装或启用「月」。开始收集会启动本地提取服务，回看笔记可离线使用。"
+    $detail.Text = "只在所选库中安装或启用「探知」。开始收集会启动本地提取服务，回看笔记可离线使用。"
     $form.Controls.Add($detail)
 
     $cancel = New-Object System.Windows.Forms.Button

@@ -1,6 +1,5 @@
 """Smoke-test the launcher with Windows PowerShell 5.1, without opening a vault."""
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import json
 import os
 import shutil
@@ -31,12 +30,11 @@ $test = @([pscustomobject]@{Path="C:\A\书";VaultId="aa11"},[pscustomobject]@{Pa
     Get-YueOpenUri $test "C:\空 格" "1.1.0" "library"
 ) | ConvertTo-Json -Compress
 """
-        with TemporaryDirectory() as root:
-            path = Path(root) / "test.ps1"
-            path.write_text(script, encoding="utf-8-sig")
-            output = subprocess.check_output(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(path)], timeout=15
-            )
+        # Only execute the extracted, pure URI builder. No .ps1 is installed,
+        # and no machine or user execution policy is changed by the test.
+        output = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout=15
+        )
         self.assertEqual(json.loads(output.decode("utf-8")), [
             "obsidian://yue-douyin-knowledge?vault=bb22&view=capture",
             "obsidian://yue-douyin-knowledge?vault=aa11&view=library",

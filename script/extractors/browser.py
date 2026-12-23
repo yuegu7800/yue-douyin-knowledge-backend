@@ -4,18 +4,20 @@ import json
 import logging
 import os
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from script.douyin_resolver import (
     DouyinContentMeta,
+    DouyinResolveError,
     _meta_from_aweme_item,
     expand_share_url,
     extract_aweme_id,
     parse_share_page_html,
 )
+from script.discovery import candidate, visible_works
 from script.extractors.base import ExtractorFailure
 from script.paths import PROJECT_ROOT
 
@@ -25,16 +27,20 @@ _PROFILE_LOCK = threading.Lock()
 
 def _require_accessible_page(title: str, description: str) -> None:
     """Report an access prompt as a prompt, not as zero search results."""
-    if "验证码" in title or "安全验证" in title or "请完成下列验证" in description:
+    if "验证码" in title or "安全验证" in title or any(
+        phrase in description for phrase in ("请完成下列验证", "请先完成验证", "请完成安全验证", "拖动滑块完成验证")
+    ):
         raise ExtractorFailure(
             "抖音要求你完成页面验证。请在抖音网页上操作，复制作品链接回「收集」。",
             code="DOUYIN_VERIFICATION_REQUIRED",
         )
-    if any(text in description for text in ("登录后才能搜索", "请登录后搜索", "登录后查看搜索结果")):
+    if any(text in description for text in ("登录后才能搜索", "请登录后搜索", "登录后查看搜索结果", "请先登录再搜索", "登录后即可搜索", "登录后查看更多搜索结果")):
         raise ExtractorFailure(
             "搜索需要登录。请使用配套服务的 run-browser-login.bat 手动登录。",
             code="DOUYIN_BROWSER_LOGIN_REQUIRED",
         )
+
+
 _AWEME_API_MARKERS = (
     "/aweme/v1/web/aweme/detail/",
     "/aweme/v1/web/aweme/post/",
@@ -117,9 +123,11 @@ def _find_aweme_items(value: Any) -> list[dict[str, Any]]:
 
     def visit(node: Any) -> None:
         if isinstance(node, dict):
-            if node.get("aweme_id") and ("video" in node or "images" in node):
-                aweme_id = str(node.get("aweme_id"))
-                if aweme_id not in seen:
+            if (node.get("aweme_id") or node.get("awemeId")) and any(
+                key in node for key in ("video", "images", "desc", "caption", "title")
+            ):
+                aweme_id = str(node.get("aweme_id") or node.get("awemeId"))
+                if aweme_id not in seen and not node.get("is_ads") and node.get("aweme_type") != 101:
                     seen.add(aweme_id)
                     items.append(node)
                 return
@@ -218,7 +226,6 @@ class PersistentBrowserExtractor:
             locale="zh-CN",
             viewport={"width": 1365, "height": 900},
             args=[
-                "--disable-blink-features=AutomationControlled",
                 "--no-first-run",
                 "--disable-session-crashed-bubble",
             ],
@@ -365,9 +372,10 @@ class PersistentBrowserExtractor:
         self,
         navigation_url: str,
         *,
-        response_marker: str,
+        response_paths: tuple[str, ...],
         limit: int,
         exclude_target: bool = False,
+        interactive: bool = False,
     ) -> list[DouyinContentMeta]:
         if not self.enabled:
             raise ExtractorFailure(
@@ -375,31 +383,30 @@ class PersistentBrowserExtractor:
                 code="DOUYIN_BROWSER_DISABLED",
             )
         sync_playwright, playwright_error, timeout_error = _playwright_imports()
-        if not _PROFILE_LOCK.acquire(timeout=120):
+        if not _PROFILE_LOCK.acquire(timeout=5):
             raise ExtractorFailure(
                 "专用浏览器正在处理另一个请求，请稍后重试",
                 code="DOUYIN_BROWSER_BUSY",
             )
         try:
-            captured: list[dict[str, Any]] = []
-            seen: set[str] = set()
+            cards: dict[str, DouyinContentMeta] = {}
             with sync_playwright() as playwright:
-                context = self._launch(playwright)
+                context = self._launch(playwright, headless=False if interactive else None)
                 try:
                     page = self._new_page(context)
 
                     def capture_response(response: Any) -> None:
-                        if response_marker not in response.url:
+                        url = urlsplit(response.url)
+                        if url.scheme != "https" or url.netloc != "www.douyin.com" or url.path not in response_paths:
                             return
                         try:
                             payload = response.json()
                         except Exception:
                             return
-                        for item in _find_aweme_items(payload):
-                            aweme_id = str(item.get("aweme_id") or "")
-                            if aweme_id and aweme_id not in seen:
-                                seen.add(aweme_id)
-                                captured.append(item)
+                        for raw in _find_aweme_items(payload):
+                            meta = candidate(raw)
+                            if meta:
+                                cards.setdefault(meta.aweme_id, meta)
 
                     page.on("response", capture_response)
                     page.goto(
@@ -407,45 +414,62 @@ class PersistentBrowserExtractor:
                         wait_until="domcontentloaded",
                         timeout=self.timeout_ms,
                     )
-                    for _ in range(4):
+                    target_id = ""
+                    if exclude_target:
+                        for url in (page.url, navigation_url):
+                            try:
+                                target_id = extract_aweme_id(url)
+                                break
+                            except (ValueError, DouyinResolveError):
+                                continue
+                    visible: dict[str, DouyinContentMeta] = {}
+                    # A visible window is opt-in. Wait for the person to finish on the
+                    # official site. Never interact with login or verification controls.
+                    attempts = 80 if interactive else 4
+                    ready_rounds = 0
+                    for attempt in range(attempts):
                         if page.is_closed():
                             raise ExtractorFailure(
-                                "抖音搜索页面被提前关闭，请重试。",
-                                code="DOUYIN_BROWSER_PAGE_CLOSED",
+                                "查找页面已关闭，可以重试。", code="DOUYIN_BROWSER_PAGE_CLOSED",
                             )
-                        page.wait_for_timeout(2_000)
-                        if not captured:
-                            _require_accessible_page(page.title(), page.locator("body").inner_text()[:2500])
-                        if len(captured) >= limit:
-                            break
-                        page.mouse.wheel(0, 1_600)
-
-                    target_id = None
-                    if exclude_target:
+                        page.wait_for_timeout(1_500)
+                        current = urlsplit(page.url)
                         try:
-                            target_id = extract_aweme_id(page.url, page.content())
-                        except Exception:
-                            target_id = None
-
-                    results: list[DouyinContentMeta] = []
-                    for item in captured:
-                        aweme_id = str(item.get("aweme_id") or "")
-                        if not aweme_id or aweme_id == target_id:
+                            if current.hostname in {"passport.douyin.com", "login.douyin.com"} or current.path.startswith("/login"):
+                                raise ExtractorFailure(
+                                    "搜索需要本人登录，请运行 run-browser-login.bat。", code="DOUYIN_BROWSER_LOGIN_REQUIRED",
+                                )
+                            body = page.locator("body").inner_text(timeout=4_000)[:3500]
+                            _require_accessible_page(page.title(), body)
+                        except ExtractorFailure:
+                            cards.clear()
+                            visible.clear()
+                            if not interactive or attempt == attempts - 1:
+                                raise
+                            ready_rounds = 0
                             continue
-                        source_url = f"https://www.douyin.com/video/{aweme_id}"
-                        try:
-                            meta = _meta_from_aweme_item(item, source_url)
-                        except Exception:
+                        if interactive and (
+                            current.hostname != "www.douyin.com" or unquote(current.path).rstrip("/") != unquote(urlsplit(navigation_url).path).rstrip("/")
+                        ):
+                            cards.clear()
+                            visible.clear()
                             continue
-                        if meta.content_type == "image":
-                            meta = replace(
-                                meta,
-                                source_url=f"https://www.douyin.com/note/{aweme_id}",
-                            )
-                        results.append(meta)
-                        if len(results) >= limit:
+                        if not exclude_target and current.hostname == "www.douyin.com" and current.path.startswith("/search/"):
+                            for work in visible_works(page, limit):
+                                visible.setdefault(work.aweme_id, work)
+                        count = len((cards.keys() | visible.keys()) - {target_id})
+                        if count >= limit or any(word in body for word in ("暂时没有更多", "没有更多了", "没有找到相关结果")):
                             break
-                    return results
+                        if interactive:
+                            ready_rounds = ready_rounds + 1 if count else 0
+                            if ready_rounds >= 3:
+                                break
+                        elif attempt < 3:
+                            page.mouse.wheel(0, 1_200)
+
+                    for key, work in visible.items():
+                        cards.setdefault(key, work)
+                    return [work for key, work in cards.items() if key != target_id][:limit]
                 finally:
                     context.close()
         except ExtractorFailure:
@@ -456,9 +480,13 @@ class PersistentBrowserExtractor:
                 code="DOUYIN_DISCOVERY_TIMEOUT",
             ) from exc
         except playwright_error as exc:
+            if "has been closed" in str(exc).lower():
+                raise ExtractorFailure("已关闭查找窗口，本次未导入作品。", code="DOUYIN_BROWSER_PAGE_CLOSED") from exc
+            missing = "executable doesn't exist" in str(exc).lower() or "not found" in str(exc).lower()
             raise ExtractorFailure(
-                str(exc),
-                code="DOUYIN_DISCOVERY_BROWSER_FAILED",
+                "请安装 Chrome 或将浏览器通道设为 msedge。" if missing else
+                "查找页面未能打开。检查网络，关闭专用登录窗口后重试。",
+                code="DOUYIN_BROWSER_LAUNCH_FAILED" if missing else "DOUYIN_DISCOVERY_BROWSER_FAILED",
             ) from exc
         finally:
             _PROFILE_LOCK.release()
@@ -468,6 +496,7 @@ class PersistentBrowserExtractor:
         query: str,
         *,
         limit: int = 20,
+        interactive: bool = False,
     ) -> list[DouyinContentMeta]:
         query = query.strip()
         if not query:
@@ -480,8 +509,9 @@ class PersistentBrowserExtractor:
             extra={"event": "discovery.search.started", "stage": "discovery"},
         )
         return self._discover(
-            f"https://www.douyin.com/search/{quote(query)}?type=video",
-            response_marker="/aweme/v1/web/search/item/",
+            f"https://www.douyin.com/search/{quote(query, safe='')}?type=video",
+            response_paths=("/aweme/v1/web/search/item/", "/aweme/v1/web/general/search/"),
+            interactive=interactive,
             limit=max(1, min(limit, 30)),
         )
 
@@ -498,7 +528,7 @@ class PersistentBrowserExtractor:
         )
         return self._discover(
             share_url,
-            response_marker="/aweme/v1/web/aweme/related/",
+            response_paths=("/aweme/v1/web/aweme/related/",),
             limit=max(1, min(limit, 30)),
             exclude_target=True,
         )

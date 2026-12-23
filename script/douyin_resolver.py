@@ -43,6 +43,7 @@ class DouyinContentMeta:
     download_url: str = ""
     cover_url: str | None = None
     image_urls: list[str] = field(default_factory=list)
+    duration_seconds: int | None = None
 
 
 # 兼容旧名
@@ -76,7 +77,8 @@ def _session() -> requests.Session:
 
 def expand_share_url(share_text: str) -> str:
     """从分享文案或短链中提取抖音链接。"""
-    for match in re.finditer(r"""https?://[^\s<>"'，。！？、；：【】（）《》]+""", share_text, re.I):
+    share_text = re.sub(r"[\u200b\ufeff]", "", share_text)
+    for match in re.finditer(r"""https?://[^\s<>"'，。！？、；：【】（）《》“”‘’]+""", share_text, re.I):
         url = match.group().rstrip(".,;)]}!?…")
         try:
             parsed = urlsplit(url)
@@ -89,9 +91,9 @@ def expand_share_url(share_text: str) -> str:
                         "iesdouyin.com", "www.iesdouyin.com"}:
             continue
         modal = parse_qs(parsed.query).get("modal_id", [""])[0]
-        if re.fullmatch(r"[0-9]+", modal):
+        if re.fullmatch(r"[0-9]{1,30}", modal):
             return f"https://www.douyin.com/video/{modal}"
-        if parsed.path.strip("/"):
+        if parsed.path.strip("/") and not re.match(r"^/(user|search|tag|music|hashtag|live)(/|$)", parsed.path, re.I):
             return url
     raise DouyinResolveError("未在输入中找到抖音链接")
 
@@ -327,7 +329,23 @@ def parse_share_page_html(html: str, page_url: str, original_share: str) -> Douy
             continue
         items = _find_item_list(payload)
         if items:
-            meta = _meta_from_aweme_item(items[0], original_share)
+            # Several public pages include other works before the requested one.
+            wanted = ""
+            for url in (original_share, page_url):
+                try:
+                    wanted = extract_aweme_id(url)
+                    break
+                except DouyinResolveError:
+                    continue
+            item = items[0]
+            if wanted:
+                match = next((row for row in items if isinstance(row, dict)
+                              and str(row.get("aweme_id") or row.get("awemeId") or "") == wanted), None)
+                if match is not None:
+                    item = match
+                elif len(items) != 1 or item.get("aweme_id") or item.get("awemeId"):
+                    continue
+            meta = _meta_from_aweme_item(item, original_share)
             if not meta.aweme_id:
                 meta = DouyinContentMeta(
                     aweme_id=extract_aweme_id(page_url, html),
