@@ -5,7 +5,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Literal, Sequence
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import requests
 
@@ -76,14 +76,24 @@ def _session() -> requests.Session:
 
 def expand_share_url(share_text: str) -> str:
     """从分享文案或短链中提取抖音链接。"""
-    text = share_text.strip()
-    match = re.search(
-        r"https?://(?:v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|m\.douyin\.com)[^\s\]]*",
-        text,
-    )
-    if not match:
-        raise DouyinResolveError("未在输入中找到抖音链接")
-    return match.group(0).rstrip("/.,;)")
+    for match in re.finditer(r"""https?://[^\s<>"'，。！？、；：【】（）《》]+""", share_text, re.I):
+        url = match.group().rstrip(".,;)]}!?…")
+        try:
+            parsed = urlsplit(url)
+            if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+                continue
+            host = parsed.hostname or ""
+        except ValueError:
+            continue
+        if host not in {"v.douyin.com", "douyin.com", "www.douyin.com", "m.douyin.com",
+                        "iesdouyin.com", "www.iesdouyin.com"}:
+            continue
+        modal = parse_qs(parsed.query).get("modal_id", [""])[0]
+        if re.fullmatch(r"[0-9]+", modal):
+            return f"https://www.douyin.com/video/{modal}"
+        if parsed.path.strip("/"):
+            return url
+    raise DouyinResolveError("未在输入中找到抖音链接")
 
 
 def normalize_to_share_page(url: str) -> str:

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from script.config import Settings
 from script.douyin_resolver import DouyinContentMeta
-from script.pipeline import _process_video
+from script.pipeline import _process_image_note, _process_video
 from script.ocr_extractor import OCRLine, OCRResult
 from script.transcriber import TranscriptResult
 
@@ -39,6 +39,43 @@ class MediaCleanupTests(unittest.TestCase):
             source_url="https://www.douyin.com/video/123",
             download_url="https://media/video.mp4",
         )
+
+    @patch("script.pipeline.transcribe_audio", side_effect=_fake_transcribe)
+    @patch("script.pipeline.extract_audio", side_effect=_fake_extract)
+    @patch("script.pipeline.download_file", side_effect=_fake_download)
+    def test_prior_explicit_exports_are_not_owned_by_the_current_run(self, *_mocks) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            previously_saved = ("video.mp4", "audio.wav", "download_url.txt")
+            for name in previously_saved:
+                (directory / name).write_bytes(b"user export")
+            _process_video(self.meta, directory, Settings(output_dir=directory, transcription_mode="asr"))
+            for name in previously_saved:
+                self.assertEqual((directory / name).read_bytes(), b"user export")
+            self.assertFalse(any(directory.glob(".media-*")))
+
+    @patch("script.pipeline.LocalOCREngine")
+    @patch("script.pipeline.download_file", side_effect=_fake_download)
+    def test_carousel_ignores_unrelated_files_and_preserves_page_attribution(self, _download, ocr):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            self.meta.content_type = "image"
+            self.meta.image_urls = ["1.jpg", "2.png", "3.webp"]
+            self.meta.title = "重复的页眉"
+            (directory / "images").mkdir()
+            (directory / "images" / "02.jpg").write_bytes(b"old export")
+            (directory / "images" / "01.jpg").touch()
+            repeated = OCRLine(timestamp=0.0, text=self.meta.title, score=0.9)
+            ocr.return_value.recognize_image.side_effect = [
+                [repeated], ValueError("bad page"), [repeated, OCRLine(0, "最后一页", 0.98)]
+            ]
+            _process_image_note(self.meta, directory, Settings(output_dir=directory))
+            data = json.loads((directory / "transcript_segments.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["source_details"]["image_files"], ["01.jpg", "02.png", "03.webp"])
+            self.assertEqual([row["image_index"] for row in data["segments"]], [1, 3, 3])
+            self.assertEqual(data["full_text"], "重复的页眉\n重复的页眉\n最后一页")
+            self.assertEqual((directory / "images" / "02.jpg").read_bytes(), b"old export")
+            self.assertEqual((directory / "images" / "01.jpg").read_bytes(), b"video")
 
     @patch("script.pipeline.transcribe_audio", side_effect=_fake_transcribe)
     @patch("script.pipeline.extract_audio", side_effect=_fake_extract)

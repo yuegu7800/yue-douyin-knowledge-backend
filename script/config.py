@@ -17,3 +17,4 @@ class Settings:
     transcription_mode: str = "auto"
     skip_transcribe: bool = False
     keep_media: bool = False
+    hotwords: str = ""

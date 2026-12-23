@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import re
 import time
+from collections import deque
 from typing import Iterable
 
 import cv2
@@ -232,7 +233,7 @@ def extract_video_subtitles(
     frame_index = 0
     sampled_frames = 0
     ocr_frames = 0
-    signatures: list[np.ndarray] = []
+    signatures: deque[np.ndarray] = deque(maxlen=8)
     found: list[OCRLine] = []
     try:
         while True:
@@ -249,7 +250,7 @@ def extract_video_subtitles(
             for crop in crops:
                 signature = _visual_signature(crop)
                 if signatures and min(
-                    _signature_distance(signature, old) for old in signatures[-8:]
+                    _signature_distance(signature, old) for old in signatures
                 ) < change_threshold:
                     continue
                 signatures.append(signature)

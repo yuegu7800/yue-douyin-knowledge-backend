@@ -21,6 +21,20 @@ from script.paths import PROJECT_ROOT
 
 LOGGER = logging.getLogger(__name__)
 _PROFILE_LOCK = threading.Lock()
+
+
+def _require_accessible_page(title: str, description: str) -> None:
+    """Report an access prompt as a prompt, not as zero search results."""
+    if "验证码" in title or "安全验证" in title or "请完成下列验证" in description:
+        raise ExtractorFailure(
+            "抖音要求你完成页面验证。请在抖音网页上操作，复制作品链接回「收集」。",
+            code="DOUYIN_VERIFICATION_REQUIRED",
+        )
+    if any(text in description for text in ("登录后才能搜索", "请登录后搜索", "登录后查看搜索结果")):
+        raise ExtractorFailure(
+            "搜索需要登录。请使用配套服务的 run-browser-login.bat 手动登录。",
+            code="DOUYIN_BROWSER_LOGIN_REQUIRED",
+        )
 _AWEME_API_MARKERS = (
     "/aweme/v1/web/aweme/detail/",
     "/aweme/v1/web/aweme/post/",
@@ -400,6 +414,8 @@ class PersistentBrowserExtractor:
                                 code="DOUYIN_BROWSER_PAGE_CLOSED",
                             )
                         page.wait_for_timeout(2_000)
+                        if not captured:
+                            _require_accessible_page(page.title(), page.locator("body").inner_text()[:2500])
                         if len(captured) >= limit:
                             break
                         page.mouse.wheel(0, 1_600)

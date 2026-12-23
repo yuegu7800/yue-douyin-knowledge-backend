@@ -21,7 +21,7 @@ def _reexec_with_venv_if_needed() -> None:
             ROOT / ".venv" / "bin" / "python",
         )
         for venv_python in candidates:
-            if venv_python.is_file():
+            if venv_python.is_file() and venv_python.absolute() != Path(sys.executable).absolute():
                 os.execv(
                     str(venv_python),
                     [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]],
@@ -31,7 +31,7 @@ def _reexec_with_venv_if_needed() -> None:
             "  python3 -m venv .venv\n"
             "  source .venv/bin/activate\n"
             "  pip install -r requirements.txt\n"
-            "或运行：./run.sh \"分享链接\"",
+            "Windows 可以先运行 setup-windows.bat。",
             file=sys.stderr,
         )
         raise SystemExit(1)

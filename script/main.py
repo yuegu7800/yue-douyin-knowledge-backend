@@ -40,6 +40,17 @@ def parse_args() -> argparse.Namespace:
         help="faster-whisper 模型大小（默认: small）",
     )
     p.add_argument(
+        "--transcript-mode",
+        choices=["auto", "ocr", "asr", "compare"],
+        default="auto",
+        help="优先识别字幕、仅字幕、语音、字幕与语音对照",
+    )
+    p.add_argument(
+        "--hotwords",
+        default="",
+        help="本地语音提示词，用逗号分隔，最多 160 字",
+    )
+    p.add_argument(
         "--device",
         default="auto",
         help="推理设备: auto / cpu / cuda（默认: auto）",
@@ -70,6 +81,8 @@ def main() -> int:
     settings = Settings(
         output_dir=args.output,
         whisper_model=args.model,
+        transcription_mode=args.transcript_mode,
+        hotwords=args.hotwords[:160],
         whisper_device=args.device,
         whisper_compute_type=args.compute_type,
         keep_media=args.keep_media,

@@ -13,18 +13,18 @@ class TranscriptResult:
     segments: list[dict]
 
 
-DEFAULT_HOTWORDS = (
-    "恋爱技巧, 高情商回复, 情感沟通, 亲密关系, 异地恋, 魅魔教学, "
-    "声控, 配音, 顾虑, 思绪, 空隙, 擅长, 直白表达, 机会"
-)
+RELATIONSHIP_TERMS = ("恋爱技巧", "高情商回复", "情感沟通", "亲密关系", "异地恋")
 
 
-def build_transcription_hints(title: str = "", author: str = "") -> tuple[str, str]:
-    """Build a short Chinese context prompt and hotword list from public metadata."""
+def build_transcription_hints(title: str = "", author: str = "", hotwords: str = "") -> tuple[str, str]:
+    """Give explicit vocabulary priority and keep unrelated topics out of the prompt."""
     clean_title = re.sub(r"\s+", " ", title).strip()[:220]
     clean_author = re.sub(r"\s+", " ", author).strip()[:60]
     tags = re.findall(r"#([^#\s]+)", clean_title)
-    metadata_words = ", ".join(dict.fromkeys(tags))
+    supplied = [word.strip() for word in re.split(r"[,，、\n]+", hotwords[:160]) if word.strip()]
+    terms = [*supplied, *tags]
+    if not supplied and any(term in clean_title for term in RELATIONSHIP_TERMS):
+        terms.extend(("顾虑", "思绪", "直白表达"))
 
     context_parts = ["以下是简体中文短视频的口播原文，请准确转写，不要改写。"]
     if clean_title:
@@ -32,9 +32,7 @@ def build_transcription_hints(title: str = "", author: str = "") -> tuple[str, s
     if clean_author:
         context_parts.append(f"作者：{clean_author}")
 
-    hotword_parts = [metadata_words, DEFAULT_HOTWORDS]
-    hotwords = ", ".join(part for part in hotword_parts if part)
-    return " ".join(context_parts), hotwords
+    return " ".join(context_parts), ", ".join(dict.fromkeys(terms))
 
 
 def to_simplified_chinese(text: str) -> str:
@@ -58,11 +56,15 @@ def transcribe_audio(
     """
     from faster_whisper import WhisperModel
 
-    model = WhisperModel(
-        model_size,
-        device=device,
-        compute_type=compute_type,
-    )
+    # A cached model should work with no network and no remote update check.
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        model = WhisperModel(
+            model_size, device=device, compute_type=compute_type, local_files_only=True
+        )
+    except LocalEntryNotFoundError:
+        model = WhisperModel(model_size, device=device, compute_type=compute_type)
     segments_iter, info = model.transcribe(
         str(audio_path),
         language=language,

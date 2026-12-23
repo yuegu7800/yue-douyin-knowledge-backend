@@ -1,15 +1,41 @@
-param([switch]$SkipObsidian, [switch]$ListVaults, [string]$VaultPath)
+﻿param(
+    [switch]$SkipObsidian,
+    [switch]$SkipOpen,
+    [switch]$ListVaults,
+    [switch]$InstallOnly,
+    [switch]$NoDialog,
+    [string]$VaultPath,
+    [ValidateSet("capture", "library")][string]$View = "capture"
+)
 
 $ErrorActionPreference = "Stop"
+
+trap {
+    $message = $_.Exception.Message
+    if ($NoDialog) { [Console]::Error.WriteLine($message); exit 1 }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show(
+            $message,
+            "月 · 抖音知识库启动失败",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+    } catch {}
+    [Console]::Error.WriteLine($message)
+    exit 1
+}
+
 $backendRoot = $PSScriptRoot
 $pythonPath = Join-Path $backendRoot ".venv\Scripts\python.exe"
 $appPath = Join-Path $backendRoot "web\app.py"
-$pluginId = "yue-douyin-knowledge"
-$pluginSource = Join-Path (Split-Path $backendRoot -Parent) $pluginId
+$installer = Join-Path $backendRoot "script\vault_install.py"
 $logDir = Join-Path $backendRoot "logs"
 $stdoutLog = Join-Path $logDir "desktop-launcher.stdout.log"
 $stderrLog = Join-Path $logDir "desktop-launcher.stderr.log"
-$healthUrl = "http://127.0.0.1:5050/api/health"
+$backendPort = 5051
+$serviceBaseUrl = "http://127.0.0.1:$backendPort"
+$healthUrl = "$serviceBaseUrl/api/health"
 $obsidianConfig = Join-Path $env:APPDATA "obsidian\obsidian.json"
 
 function Get-ObsidianVaults {
@@ -24,6 +50,7 @@ function Get-ObsidianVaults {
                     $found[$fullPath] = [pscustomobject]@{
                         Name = Split-Path -Leaf $fullPath
                         Path = $fullPath
+                        VaultId = $property.Name
                         LastUsed = [long]($property.Value.ts)
                     }
                 }
@@ -39,6 +66,7 @@ function Get-ObsidianVaults {
                     $found[$fullPath] = [pscustomobject]@{
                         Name = $directory.Name
                         Path = $fullPath
+                        VaultId = $null
                         LastUsed = 0
                     }
                 }
@@ -52,27 +80,35 @@ function Select-ObsidianVault([array]$Vaults) {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = "月 · 选择 Obsidian 知识库"
+    $form.Text = "月 · 抖音知识库"
     $form.StartPosition = "CenterScreen"
-    $form.Size = New-Object System.Drawing.Size(650, 215)
+    $form.ClientSize = New-Object System.Drawing.Size(630, 231)
+    $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96,96)
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
     $form.FormBorderStyle = "FixedDialog"
     $form.MaximizeBox = $false
     $form.MinimizeBox = $false
     $form.TopMost = $true
+    $form.BackColor = [System.Drawing.Color]::White
+    $form.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 10)
+    $ink = [System.Drawing.Color]::FromArgb(22,108,96)
 
     $label = New-Object System.Windows.Forms.Label
-    $label.Text = "请选择本次要打开并使用插件的知识库："
+    $label.Text = "在哪个库里打开月？"
+    $label.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 14, [System.Drawing.FontStyle]::Bold)
+    $label.ForeColor = $ink
     $label.AutoSize = $true
-    $label.Location = New-Object System.Drawing.Point(22, 24)
+    $label.Location = New-Object System.Drawing.Point(21, 20)
     $form.Controls.Add($label)
 
     $selector = New-Object System.Windows.Forms.ComboBox
     $selector.DropDownStyle = "DropDownList"
-    $selector.Location = New-Object System.Drawing.Point(24, 58)
-    $selector.Size = New-Object System.Drawing.Size(590, 28)
+    $selector.Location = New-Object System.Drawing.Point(25, 65)
+    $selector.Size = New-Object System.Drawing.Size(580, 30)
+    $selector.AccessibleName = "选择 Obsidian 库"
     foreach ($vault in $Vaults) {
         [void]$selector.Items.Add([pscustomobject]@{
-            Display = "$($vault.Name)  -  $($vault.Path)"
+            Display = "$($vault.Name)    ·    $($vault.Path)"
             Path = $vault.Path
         })
     }
@@ -80,86 +116,130 @@ function Select-ObsidianVault([array]$Vaults) {
     if ($selector.Items.Count -gt 0) { $selector.SelectedIndex = 0 }
     $form.Controls.Add($selector)
 
-    $openButton = New-Object System.Windows.Forms.Button
-    $openButton.Text = "打开"
-    $openButton.Location = New-Object System.Drawing.Point(426, 112)
-    $openButton.Size = New-Object System.Drawing.Size(88, 32)
-    $openButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    $form.AcceptButton = $openButton
-    $form.Controls.Add($openButton)
+    $detail = New-Object System.Windows.Forms.Label
+    $detail.Location = New-Object System.Drawing.Point(22, 105)
+    $detail.Size = New-Object System.Drawing.Size(589, 48)
+    $detail.ForeColor = [System.Drawing.Color]::FromArgb(71,85,83)
+    $detail.Text = "只在所选库中安装或启用「月」。开始收集会启动本地提取服务，回看笔记可离线使用。"
+    $form.Controls.Add($detail)
 
-    $cancelButton = New-Object System.Windows.Forms.Button
-    $cancelButton.Text = "取消"
-    $cancelButton.Location = New-Object System.Drawing.Point(526, 112)
-    $cancelButton.Size = New-Object System.Drawing.Size(88, 32)
-    $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $form.CancelButton = $cancelButton
-    $form.Controls.Add($cancelButton)
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = "取消"
+    $cancel.Location = New-Object System.Drawing.Point(25, 166)
+    $cancel.Size = New-Object System.Drawing.Size(86, 39)
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.CancelButton = $cancel
+    $form.Controls.Add($cancel)
 
-    if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $selector.SelectedItem) {
-        return [string]$selector.SelectedItem.Path
+    $read = New-Object System.Windows.Forms.Button
+    $read.Text = "回看笔记"
+    $read.Location = New-Object System.Drawing.Point(339, 166)
+    $read.Size = New-Object System.Drawing.Size(126, 39)
+    $read.DialogResult = [System.Windows.Forms.DialogResult]::Yes
+    $form.Controls.Add($read)
+
+    $open = New-Object System.Windows.Forms.Button
+    $open.Text = "开始收集"
+    $open.Location = New-Object System.Drawing.Point(479, 166)
+    $open.Size = New-Object System.Drawing.Size(126, 39)
+    $open.BackColor = $ink
+    $open.ForeColor = [System.Drawing.Color]::White
+    $open.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $open.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.AcceptButton = $open
+    $form.Controls.Add($open)
+
+    try {
+        $answer = $form.ShowDialog()
+        if ($answer -eq [System.Windows.Forms.DialogResult]::OK -or $answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+            return [pscustomobject]@{
+                Path = $selector.SelectedItem.Path
+                View = $(if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { "library" } else { "capture" })
+            }
+        }
+        return $null
+    } finally {
+        $form.Dispose()
     }
-    return $null
+}
+
+function Get-YueOpenUri([array]$Vaults, [string]$Path, [string]$PluginVersion, [string]$Page) {
+    # Obsidian routes custom protocols by vault ID. Names need not be unique.
+    $match = $Vaults | Where-Object { $_.Path -eq $Path } | Select-Object -First 1
+    if ($match -and $match.VaultId) {
+        $key = [System.Uri]::EscapeDataString($match.VaultId)
+        if ([version]$PluginVersion -ge [version]"1.1.0") {
+            return "obsidian://yue-douyin-knowledge?vault=$key&view=$Page"
+        }
+        return "obsidian://open?vault=$key"
+    }
+    # A newly discovered folder may not have been registered by Obsidian yet.
+    return "obsidian://open?path=$([System.Uri]::EscapeDataString($Path))"
 }
 
 function Install-YuePlugin([string]$SelectedVault) {
-    $obsidianDir = Join-Path $SelectedVault ".obsidian"
-    $pluginTarget = Join-Path (Join-Path $obsidianDir "plugins") $pluginId
-    foreach ($name in @("main.js", "manifest.json", "styles.css")) {
-        if (-not (Test-Path -LiteralPath (Join-Path $pluginSource $name))) {
-            throw "插件文件缺失：$name"
-        }
-    }
-    New-Item -ItemType Directory -Path $pluginTarget -Force | Out-Null
-    foreach ($name in @("main.js", "manifest.json", "styles.css")) {
-        Copy-Item -LiteralPath (Join-Path $pluginSource $name) -Destination $pluginTarget -Force
-    }
-
-    $enabledPath = Join-Path $obsidianDir "community-plugins.json"
-    $enabled = @()
-    if (Test-Path -LiteralPath $enabledPath) {
-        try { $enabled = @(Get-Content -Raw -Encoding UTF8 -LiteralPath $enabledPath | ConvertFrom-Json) } catch {}
-    }
-    if ($enabled -notcontains $pluginId) {
-        $enabled += $pluginId
-        $enabled | ConvertTo-Json | Set-Content -LiteralPath $enabledPath -Encoding UTF8
-    }
+    if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "找不到插件安装程序：$installer" }
+    $result = & $pythonPath -X utf8 $installer $SelectedVault
+    if ($LASTEXITCODE -ne 0) { throw ($result -join "`n") }
+    return ($result | ConvertFrom-Json)
 }
 
 function Get-BackendHealth {
-    try { return Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2 } catch { return $null }
+    try { return Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 3 } catch { return $null }
 }
 
+function Start-YueService {
+    $health = Get-BackendHealth
+    if ($health) {
+        if ($health.service_id -ne "yue-douyin-knowledge-backend" -or -not $health.success) {
+            throw "端口 $backendPort 已被其他服务占用，未改动该进程。"
+        }
+        return
+    }
+    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+    $env:PORT = [string]$backendPort
+    $env:PYTHONUTF8 = "1"
+    $env:FLASK_DEBUG = "0"
+    $process = Start-Process -FilePath $pythonPath -ArgumentList @("-X", "utf8", ('"' + $appPath + '"')) -WorkingDirectory $backendRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+    $deadline = [DateTime]::UtcNow.AddSeconds(40)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 400
+        $health = Get-BackendHealth
+        if ($health -and $health.success -and $health.service_id -eq "yue-douyin-knowledge-backend") { return }
+        if ($health) { throw "端口 $backendPort 已被其他服务占用，未改动该进程。" }
+        if ($process.HasExited) { throw "服务启动失败，请检查端口 $backendPort 和日志：$stderrLog" }
+    }
+    throw "后端未在 40 秒内启动，请查看日志：$stderrLog"
+}
+
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $vaults = @(Get-ObsidianVaults)
 if ($ListVaults) {
-    $vaults | Select-Object Name, Path, LastUsed | ConvertTo-Json
+    ConvertTo-Json -InputObject @($vaults | Select-Object Name, Path, LastUsed)
     exit 0
 }
+if ($InstallOnly -and $SkipObsidian) { throw "不能同时指定 InstallOnly 和 SkipObsidian。" }
 if (-not $SkipObsidian -and -not $VaultPath) {
-    if ($vaults.Count -eq 0) { throw "未找到 Obsidian 知识库。请先在 Obsidian 中创建或打开一个知识库。" }
-    $VaultPath = Select-ObsidianVault $vaults
-    if (-not $VaultPath) { exit 0 }
+    if ($NoDialog) { throw "非交互模式需要指定 VaultPath。" }
+    if ($vaults.Count -eq 0) { throw "未找到 Obsidian 知识库，请先在 Obsidian 中创建或打开一个知识库。" }
+    $choice = Select-ObsidianVault $vaults
+    if (-not $choice) { exit 0 }
+    $VaultPath = $choice.Path
+    $View = $choice.View
 }
 if (-not (Test-Path -LiteralPath $pythonPath)) { throw "未找到后端 Python 环境：$pythonPath" }
-if (-not (Test-Path -LiteralPath $appPath)) { throw "未找到后端程序：$appPath" }
-
-$health = Get-BackendHealth
-if ($health -and $health.service_id -ne "yue-douyin-knowledge-backend") {
-    throw "端口 5050 已被其他旧服务占用。请先关闭旧服务后再打开本快捷方式。"
-}
-if (-not $health) {
-    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-    Start-Process -FilePath $pythonPath -ArgumentList @($appPath) -WorkingDirectory $backendRoot -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
-    for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        Start-Sleep -Milliseconds 500
-        $health = Get-BackendHealth
-        if ($health -and $health.service_id -eq "yue-douyin-knowledge-backend") { break }
-    }
-    if (-not $health) { throw "后端未在 20 秒内启动，请查看日志：$stderrLog" }
-}
-
 if (-not $SkipObsidian) {
-    Install-YuePlugin $VaultPath
-    $encoded = [System.Uri]::EscapeDataString([System.IO.Path]::GetFullPath($VaultPath))
-    Start-Process "obsidian://open?path=$encoded"
+    $VaultPath = (Get-Item -LiteralPath $VaultPath).FullName
+    $installed = Install-YuePlugin $VaultPath
+    Write-Output ("Yue " + $installed.version + " | " + ($installed.changed -join ", "))
+    if ($installed.customService) { Write-Output "已保留自定义服务地址。启动器仅管理 $serviceBaseUrl" }
+}
+if (-not $InstallOnly -and ($SkipObsidian -or $View -ne "library")) {
+    if (-not (Test-Path -LiteralPath $appPath)) { throw "未找到后端程序：$appPath" }
+    Start-YueService
+    Write-Output "已连接 $serviceBaseUrl"
+}
+if (-not $SkipObsidian -and -not $SkipOpen -and -not $InstallOnly) {
+    $uri = Get-YueOpenUri $vaults $VaultPath $installed.version $View
+    Start-Process -FilePath $uri
 }

@@ -10,6 +10,7 @@ from typing import Callable, TypeVar
 
 from script.audio_extractor import FFmpegNotFoundError, extract_audio
 from script.config import Settings
+from script.crosscheck import crosscheck
 from script.douyin_resolver import DouyinContentMeta, resolve_douyin_share
 from script.downloader import download_file
 from script.errors import PipelineStageError
@@ -75,7 +76,7 @@ def _run_stage(
 
 
 def resolve_content_meta(share_text: str) -> DouyinContentMeta:
-    """仅通过分享页 SSR 公开数据解析，不依赖登录 Cookie。"""
+    """Use the configured resolver, starting with the public share page."""
     return resolve_douyin_share(share_text)
 
 
@@ -155,6 +156,7 @@ def _process_image_note(
     urls_path = out_dir / "image_urls.txt"
     urls_path.write_text("\n".join(meta.image_urls) + "\n", encoding="utf-8")
 
+    image_paths: list[Path] = []
     for i, url in enumerate(meta.image_urls, start=1):
         ext = ".jpg"
         if ".png" in url.lower():
@@ -162,7 +164,8 @@ def _process_image_note(
         elif ".webp" in url.lower():
             ext = ".webp"
         dest = images_dir / f"{i:02d}{ext}"
-        if not dest.exists():
+        image_paths.append(dest)
+        if not dest.is_file() or dest.stat().st_size == 0:
             _run_stage(
                 "download",
                 "MEDIA_DOWNLOAD_FAILED",
@@ -170,25 +173,23 @@ def _process_image_note(
                 retryable=True,
             )
 
-    body_parts = [to_simplified_chinese(meta.title)]
+    description = to_simplified_chinese(meta.title)
     segments: list[dict] = []
     ocr_lines: list[str] = []
     try:
         ocr = LocalOCREngine()
-        for image_index, image_path in enumerate(sorted(images_dir.iterdir()), start=1):
-            if not image_path.is_file():
+        for image_index, image_path in enumerate(image_paths, start=1):
+            try:
+                lines = ocr.recognize_image(image_path)
+            except Exception:
+                # One corrupt page must not suppress all remaining pages.
+                LOGGER.warning("Image OCR unavailable on page %d", image_index, exc_info=True)
                 continue
-            for line in ocr.recognize_image(image_path):
-                text = to_simplified_chinese(line.text)
-                if text and text not in ocr_lines:
+            for line in lines:
+                text = to_simplified_chinese(line.text).strip()
+                if text:
                     ocr_lines.append(text)
-                    segments.append(
-                        {
-                            "image_index": image_index,
-                            "text": text,
-                            "score": line.score,
-                        }
-                    )
+                    segments.append({"image_index": image_index, "text": text, "score": line.score})
     except Exception:
         LOGGER.exception(
             "pipeline.image_ocr.failed",
@@ -201,15 +202,17 @@ def _process_image_note(
     if ocr_lines:
         ocr_path = out_dir / "transcript_ocr.txt"
         ocr_path.write_text("\n".join(ocr_lines) + "\n", encoding="utf-8")
-        body_parts.extend(ocr_lines)
-    body = "\n".join(dict.fromkeys(part for part in body_parts if part))
+    # Repeated headers belong to their own pages. Keep the body in segment
+    # order so the vault can render page attribution without guessing.
+    prefix = [description] if description and ocr_lines[:1] != [description] else []
+    body = "\n".join([*prefix, *ocr_lines])
     _write_transcript_files(
         out_dir,
         meta,
         body,
         segments=segments,
         transcript_source="image_ocr" if ocr_lines else "description",
-        source_details={"ocr_lines": len(ocr_lines)},
+        source_details={"ocr_lines": len(ocr_lines), "image_files": [p.name for p in image_paths]},
         extra_files={
             "images_dir": images_dir.name,
             "image_urls": urls_path.name,
@@ -276,6 +279,7 @@ def _process_video(
         initial_prompt, hotwords = build_transcription_hints(
             meta.title,
             meta.author,
+            cfg.hotwords,
         )
         return _run_stage(
             "transcribe",
@@ -313,11 +317,11 @@ def _process_video(
     ) -> tuple[TranscriptResult, str, dict, dict[str, str]]:
         mode = cfg.transcription_mode
         ocr_raw_available = False
-        if mode in {"auto", "ocr"}:
+        if mode in {"auto", "ocr", "compare"}:
             try:
                 ocr_result = ocr_from(video_path)
-            except PipelineStageError:
-                if mode == "ocr":
+            except PipelineStageError as exc:
+                if mode == "ocr" or exc.stage == "download":
                     raise
                 LOGGER.warning(
                     "pipeline.ocr.fallback",
@@ -333,7 +337,9 @@ def _process_video(
                     ocr_path = out_dir / "transcript_ocr.txt"
                     ocr_path.write_text(ocr_result.text + "\n", encoding="utf-8")
                     ocr_raw_available = True
-                if mode == "ocr" or ocr_is_sufficient(ocr_result):
+                if mode == "ocr" or ocr_is_sufficient(ocr_result) or (
+                    mode == "compare" and ocr_result.text
+                ):
                     if not ocr_result.text:
                         raise PipelineStageError(
                             stage="ocr",
@@ -350,16 +356,30 @@ def _process_video(
                         }
                         for line in ocr_result.lines
                     ]
-                    return (
-                        TranscriptResult(ocr_result.text, segments),
-                        "video_ocr",
-                        {
-                            "sampled_frames": ocr_result.sampled_frames,
-                            "ocr_frames": ocr_result.ocr_frames,
-                            "ocr_duration_seconds": ocr_result.duration_seconds,
-                        },
-                        {"transcript_ocr": "transcript_ocr.txt"},
-                    )
+                    details = {
+                        "sampled_frames": ocr_result.sampled_frames,
+                        "ocr_frames": ocr_result.ocr_frames,
+                        "ocr_duration_seconds": ocr_result.duration_seconds,
+                    }
+                    files = {"transcript_ocr": "transcript_ocr.txt"}
+                    if mode == "compare":
+                        try:
+                            voice = transcribe_from(video_path, audio_path)
+                        except PipelineStageError as exc:
+                            # Do not throw away working captions if the optional
+                            # model cannot load or the video has no audio track.
+                            details["review"] = {
+                                "status": "asr_failed", "code": exc.code,
+                                "compared": 0, "captions": len(segments), "differences": [],
+                            }
+                        else:
+                            (out_dir / "transcript_asr.txt").write_text(voice.text + "\n", encoding="utf-8")
+                            files["transcript_asr"] = "transcript_asr.txt"
+                            details["review"] = crosscheck(segments, voice.segments)
+                            details["whisper_model"] = cfg.whisper_model
+                            if voice.text and not ocr_is_sufficient(ocr_result):
+                                return voice, "asr", details, files
+                    return TranscriptResult(ocr_result.text, segments), "video_ocr", details, files
                 LOGGER.info(
                     "pipeline.ocr.fallback",
                     extra={
@@ -371,6 +391,11 @@ def _process_video(
                 )
 
         asr_result = transcribe_from(video_path, audio_path)
+        if not asr_result.text.strip():
+            raise PipelineStageError(
+                stage="transcribe", code="NO_SPEECH",
+                message="未检测到可转写的语音。可以试试字幕识别，或手动粘贴文案。",
+            )
         asr_path = out_dir / "transcript_asr.txt"
         asr_path.write_text(asr_result.text + "\n", encoding="utf-8")
         return (
@@ -379,6 +404,7 @@ def _process_video(
             {
                 "whisper_model": cfg.whisper_model,
                 "ocr_fallback": ocr_raw_available,
+                **({"review": crosscheck([], asr_result.segments)} if mode == "compare" else {}),
             },
             {
                 **(
@@ -426,14 +452,8 @@ def _process_video(
     )
 
     if not cfg.keep_media:
-        # Clean media retained by older versions after successful extraction.
-        for legacy_path in (
-            out_dir / "video.mp4",
-            out_dir / f"audio.{cfg.audio_format}",
-            download_url_path,
-        ):
-            if legacy_path.is_file():
-                legacy_path.unlink()
+        # TemporaryDirectory owns this run's media. Do not remove standalone
+        # files saved by a previous explicit --keep-media or video-only export.
         LOGGER.info(
             "pipeline.media.cleaned",
             extra={"event": "media.cleaned", "stage": "cleanup"},

@@ -7,7 +7,9 @@ import json
 import importlib.util
 import logging
 import os
+import re
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -58,7 +60,7 @@ from flask import (
 
 from script.config import Settings
 from script.audio_extractor import FFmpegNotFoundError, ensure_ffmpeg
-from script.douyin_resolver import resolve_douyin_share
+from script.douyin_resolver import DouyinResolveError, expand_share_url, resolve_douyin_share
 from script.errors import PipelineStageError
 from script.extractors.browser import PersistentBrowserExtractor
 from script.observability import configure_logging, reset_request_id, set_request_id
@@ -71,7 +73,23 @@ app = Flask(__name__, template_folder="templates")
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v2", "large-v3"]
-TRANSCRIPTION_MODES = {"auto", "ocr", "asr"}
+TRANSCRIPTION_MODES = {"auto", "ocr", "asr", "compare"}
+EXTRACTION_LOCK = threading.Lock()
+
+
+def _json_fields() -> dict:
+    payload = request.get_json(silent=True)
+    return payload if isinstance(payload, dict) else {}
+
+
+def _share_link(data: dict) -> str:
+    value = data.get("url")
+    if not isinstance(value, str):
+        return ""
+    try:
+        return expand_share_url(value)
+    except DouyinResolveError:
+        return ""
 
 
 @app.before_request
@@ -163,16 +181,40 @@ def _read_transcript(out_dir: Path) -> str:
     return text.strip()
 
 
-def _list_images(out_dir: Path) -> list[str]:
+def _read_segments(out_dir: Path) -> list[dict]:
+    """Only return display data. Never include the resolver's raw metadata."""
+    path = out_dir / "transcript_segments.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        LOGGER.warning("Could not read optional timestamp data")
+        return []
+    rows = data.get("segments") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [
+        {key: row[key] for key in ("text", "start", "end", "image_index", "score") if key in row}
+        for row in rows if isinstance(row, dict) and isinstance(row.get("text"), str)
+    ]
+
+
+def _list_images(out_dir: Path, meta: dict | None = None) -> list[str]:
     images_dir = out_dir / "images"
     if not images_dir.is_dir():
         return []
     rel = out_dir.relative_to(OUTPUT_DIR)
-    files = sorted(images_dir.glob("*"))
+    details = (meta or {}).get("source_details") or {}
+    names = details.get("image_files") if isinstance(details, dict) else None
+    if isinstance(names, list):
+        files = [images_dir / f for f in names if isinstance(f, str) and re.fullmatch(r"\d+\.(?:jpe?g|png|webp|gif)", f)]
+    else:
+        files = sorted(images_dir.glob("*"))
     return [
         url_for("serve_output", subpath=f"{rel.as_posix()}/images/{f.name}")
         for f in files
-        if f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+        if f.is_file() and f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
     ]
 
 
@@ -237,10 +279,11 @@ def index():
         model = "small"
 
     try:
-        out_dir = process_douyin_share(
-            share_text,
-            settings=Settings(output_dir=OUTPUT_DIR, whisper_model=model),
-        )
+        with EXTRACTION_LOCK:
+            out_dir = process_douyin_share(
+                share_text,
+                settings=Settings(output_dir=OUTPUT_DIR, whisper_model=model),
+            )
         meta_path = out_dir / "meta.json"
         meta = {}
         if meta_path.exists():
@@ -254,7 +297,7 @@ def index():
             "out_dir": str(out_dir.resolve()),
             "rel_dir": rel,
             "transcript": _read_transcript(out_dir),
-            "images": _list_images(out_dir),
+            "images": _list_images(out_dir, meta),
         }
         return _render_index_page(result=result)
     except Exception as e:
@@ -269,12 +312,11 @@ def api_health():
         ffmpeg_path = ensure_ffmpeg()
     except FFmpegNotFoundError:
         ffmpeg_path = None
-    try:
-        import faster_whisper  # noqa: F401
-
-        whisper_available = True
-    except ImportError:
-        whisper_available = False
+    # Presence checks should not load the model runtime or stall an editor's
+    # startup. Import/model failures are reported by the transcription stage.
+    whisper_available = all(
+        importlib.util.find_spec(name) is not None for name in ("faster_whisper", "ctranslate2")
+    )
     ocr_available = (
         importlib.util.find_spec("rapidocr") is not None
         and importlib.util.find_spec("onnxruntime") is not None
@@ -286,7 +328,7 @@ def api_health():
         {
             "success": True,
             "service_id": "yue-douyin-knowledge-backend",
-            "service_version": "1.0.0",
+            "service_version": "1.1.0",
             "api_key_configured": True,
             "engine": "local",
             "whisper": "faster-whisper",
@@ -313,8 +355,7 @@ def api_health():
 
 @app.route("/api/video/info", methods=["POST"])
 def api_video_info():
-    data = request.get_json(silent=True) or {}
-    share_text = (data.get("url") or "").strip()
+    share_text = _share_link(_json_fields())
     if not share_text:
         return _validation_error("请输入分享链接")
     try:
@@ -340,8 +381,8 @@ def api_video_info():
 
 @app.route("/api/video/search", methods=["POST"])
 def api_video_search():
-    data = request.get_json(silent=True) or {}
-    query = str(data.get("query") or "").strip()
+    data = _json_fields()
+    query = data["query"].strip() if isinstance(data.get("query"), str) else ""
     if not query:
         return _validation_error("请输入搜索关键词")
     try:
@@ -368,13 +409,21 @@ def api_video_search():
             message=str(exc) or "抖音关键词搜索失败",
             retryable=True,
         )
-        return _api_error(error, status=500, default_stage="discovery")
+        return _api_error(error, status=_discovery_status(error), default_stage="discovery")
+
+
+def _discovery_status(error: PipelineStageError) -> int:
+    if error.code in {"DOUYIN_VERIFICATION_REQUIRED", "DOUYIN_BROWSER_LOGIN_REQUIRED"}:
+        return 403
+    if "TIMEOUT" in error.code:
+        return 504
+    return 500
 
 
 @app.route("/api/video/related", methods=["POST"])
 def api_video_related():
-    data = request.get_json(silent=True) or {}
-    share_text = str(data.get("url") or "").strip()
+    data = _json_fields()
+    share_text = _share_link(data)
     if not share_text:
         return _validation_error("请输入来源视频链接")
     try:
@@ -401,25 +450,32 @@ def api_video_related():
             message=str(exc) or "抖音相关推荐获取失败",
             retryable=True,
         )
-        return _api_error(error, status=500, default_stage="discovery")
+        return _api_error(error, status=_discovery_status(error), default_stage="discovery")
 
 
 @app.route("/api/video/extract", methods=["POST"])
 def api_video_extract():
-    data = request.get_json(silent=True) or {}
-    share_text = (data.get("url") or "").strip()
+    data = _json_fields()
+    share_text = _share_link(data)
     model = data.get("model") or "small"
     if model not in WHISPER_MODELS:
         model = "small"
-    skip_transcribe = bool(
-        data.get("skip_transcribe") or data.get("mode") == "video_only"
-    )
-    keep_media = bool(data.get("keep_media"))
+    skip_transcribe = data.get("skip_transcribe") is True or data.get("mode") == "video_only"
+    keep_media = data.get("keep_media") is True
     transcription_mode = str(data.get("transcript_mode") or "auto").strip().lower()
+    hotwords = data.get("hotwords", "")
+    if not isinstance(hotwords, str) or len(hotwords) > 160:
+        return _validation_error("hotwords 应为不超过 160 字的字符串")
     if transcription_mode not in TRANSCRIPTION_MODES:
-        return _validation_error("transcript_mode 必须是 auto、ocr 或 asr")
+        return _validation_error("transcript_mode 必须是 auto、ocr、asr 或 compare")
     if not share_text:
-        return _validation_error("请输入分享链接")
+        return _validation_error("请输入有效的抖音分享链接")
+    if not EXTRACTION_LOCK.acquire(blocking=False):
+        err = PipelineStageError(
+            stage="request", code="SERVICE_BUSY", retryable=True,
+            message="另一项提取还在运行，完成后请重试。",
+        )
+        return jsonify(err.to_payload(g.request_id)), 409
     try:
         out_dir = process_douyin_share(
             share_text,
@@ -427,6 +483,7 @@ def api_video_extract():
                 output_dir=OUTPUT_DIR,
                 whisper_model=model,
                 transcription_mode=transcription_mode,
+                hotwords=hotwords.strip(),
                 skip_transcribe=skip_transcribe,
                 keep_media=keep_media,
             ),
@@ -439,15 +496,23 @@ def api_video_extract():
         video_dl = ""
         if meta.get("content_type") == "video":
             dl_path = out_dir / "download_url.txt"
-            if dl_path.exists():
-                video_dl = dl_path.read_text(encoding="utf-8").strip()
-            elif meta.get("download_url"):
+            if meta.get("download_url"):
                 video_dl = meta["download_url"]
+            elif dl_path.exists():
+                video_dl = dl_path.read_text(encoding="utf-8").strip()
 
+        content_id = str(meta.get("aweme_id", ""))
+        source = share_text
+        if re.fullmatch(r"\d+", content_id):
+            kind = "note" if meta.get("content_type") == "image" else "video"
+            source = f"https://www.douyin.com/{kind}/{content_id}"
         return jsonify(
             {
                 "success": True,
-                "video_id": meta.get("aweme_id", ""),
+                "video_id": content_id,
+                "source_url": source,
+                "segments": _read_segments(out_dir),
+                "review": (meta.get("source_details") or {}).get("review"),
                 "title": meta.get("title", ""),
                 "author": meta.get("author", ""),
                 "content_type": meta.get("content_type", "video"),
@@ -455,11 +520,13 @@ def api_video_extract():
                 "text": _read_transcript(out_dir),
                 "transcript_source": meta.get("transcript_source"),
                 "out_dir": str(out_dir.resolve()),
-                "images": _list_images(out_dir),
+                "images": _list_images(out_dir, meta),
             }
         )
     except Exception as e:
         return _api_error(e, status=500, default_stage="unknown")
+    finally:
+        EXTRACTION_LOCK.release()
 
 
 @app.route("/api/video/download")
@@ -496,14 +563,14 @@ def serve_output(subpath: str):
     subpath = unquote(subpath)
     target = (OUTPUT_DIR / subpath).resolve()
     root = OUTPUT_DIR.resolve()
-    if not str(target).startswith(str(root)) or not target.is_file():
+    if not target.is_relative_to(root) or not target.is_file():
         abort(404)
     return send_from_directory(target.parent, target.name)
 
 
 if __name__ == "__main__":
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    port = int(os.environ.get("PORT", "5050"))
+    port = int(os.environ.get("PORT", "5051"))
     debug = os.environ.get("FLASK_DEBUG", "").strip().lower() in {"1", "true", "yes"}
     print(f"打开浏览器访问: http://127.0.0.1:{port}")
     app.run(host="127.0.0.1", port=port, debug=debug, use_reloader=debug)
