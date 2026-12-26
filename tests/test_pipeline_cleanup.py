@@ -31,6 +31,25 @@ def _fake_transcribe(audio_path: Path, **kwargs) -> TranscriptResult:
 
 
 class MediaCleanupTests(unittest.TestCase):
+    def test_sparse_titles_do_not_replace_a_long_talk_in_auto_mode(self):
+        captions = OCRResult(
+            text="第一句完整字幕\n第二句完整字幕",
+            lines=[OCRLine(1.0, "第一句完整字幕", .99), OCRLine(2.0, "第二句完整字幕", .99)],
+            sampled_frames=7200, ocr_frames=2, duration_seconds=2.4,
+        )
+        for mode, expected in (("auto", "asr"), ("ocr", "video_ocr")):
+            with (
+                tempfile.TemporaryDirectory() as root,
+                patch("script.pipeline.download_file", side_effect=_fake_download),
+                patch("script.pipeline.extract_video_subtitles", return_value=captions),
+                patch("script.pipeline.extract_audio", side_effect=_fake_extract),
+                patch("script.pipeline.transcribe_audio", side_effect=_fake_transcribe) as voice,
+            ):
+                _process_video(self.meta, Path(root), Settings(output_dir=Path(root), transcription_mode=mode))
+                metadata = json.loads((Path(root) / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(metadata["transcript_source"], expected)
+                self.assertEqual(voice.call_count, int(mode == "auto"))
+
     def setUp(self) -> None:
         self.meta = DouyinContentMeta(
             aweme_id="123",

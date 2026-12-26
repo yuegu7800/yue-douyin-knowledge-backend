@@ -105,6 +105,25 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.status().status_code, 404)
         self.assertFalse(self.jobs.directory.exists())
 
+    def test_busy_refusals_can_retry_one_id_after_slot_is_released(self):
+        with patch.object(web, "process_douyin_share", return_value=self._sample()) as proc:
+            with self.lock:
+                for _ in range(2):
+                    response = self.post()
+                    self.assertEqual(response.status_code, 409)
+                    self.assertFalse(response.json["success"])
+                    self.assertEqual(response.json["error_code"], "SERVICE_BUSY")
+                    self.assertEqual(response.json["stage"], "request")
+                    self.assertIs(response.json["retryable"], True)
+                    self.assertEqual(self.status().json["error_code"], "JOB_NOT_FOUND")
+                proc.assert_not_called()
+            self.assertEqual(self.post().status_code, 202)
+            self._finish()
+            done = self.status().json
+            self.assertEqual(done["state"], "completed")
+            self.assertEqual(self.post().json, done)
+            proc.assert_called_once()
+
     def test_stale_running_receipt_is_not_silently_restarted(self):
         self.jobs.directory.mkdir()
         (self.jobs.directory / (ID+".json")).write_text(

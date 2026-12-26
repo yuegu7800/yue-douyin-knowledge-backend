@@ -57,22 +57,7 @@ function Get-ObsidianVaults {
             }
         } catch {}
     }
-    $defaultRoot = "D:\ObsidianVault"
-    if (Test-Path -LiteralPath $defaultRoot) {
-        foreach ($directory in Get-ChildItem -LiteralPath $defaultRoot -Directory) {
-            if (Test-Path -LiteralPath (Join-Path $directory.FullName ".obsidian")) {
-                $fullPath = [System.IO.Path]::GetFullPath($directory.FullName)
-                if (-not $found.ContainsKey($fullPath)) {
-                    $found[$fullPath] = [pscustomobject]@{
-                        Name = $directory.Name
-                        Path = $fullPath
-                        VaultId = $null
-                        LastUsed = 0
-                    }
-                }
-            }
-        }
-    }
+    # Limit discovery to registered vaults. -VaultPath accepts an explicit folder.
     return @($found.Values | Sort-Object LastUsed -Descending)
 }
 

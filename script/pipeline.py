@@ -314,6 +314,12 @@ def _process_video(
         text_length = len(result.text.replace("\n", "").strip())
         if not result.lines:
             return False
+        # At the default two frame samples per second an occasional title
+        # cannot stand in for a long talk. Explicit OCR mode remains available.
+        if result.sampled_frames >= 240:
+            active_minutes = {int(line.timestamp // 60) for line in result.lines}
+            if len(active_minutes) < result.sampled_frames / 360 or len(result.lines) < result.sampled_frames / 120:
+                return False
         average_score = sum(line.score for line in result.lines) / len(result.lines)
         return text_length >= 12 and len(result.lines) >= 2 and average_score >= 0.75
 

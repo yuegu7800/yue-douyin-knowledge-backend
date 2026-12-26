@@ -6,7 +6,6 @@ import logging
 from pathlib import Path
 import re
 import time
-from collections import deque
 from typing import Iterable
 
 import cv2
@@ -63,6 +62,55 @@ def _active_runs(flags: np.ndarray, *, max_gap: int = 5) -> list[tuple[int, int]
     return runs
 
 
+def _outlined_subtitle(frame: np.ndarray) -> np.ndarray | None:
+    """Separate a centred line of coloured outlines from a bright slide or table.
+
+    Look for a repeated hue, not a specific creator's colour. Ordinary white
+    captions still use the luminance path. Recognise the original RGB crop.
+    """
+    height, width = frame.shape[:2]
+    region = frame[int(height * 0.63):int(height * 0.98)]
+    if not region.size or width < 64:
+        return None
+    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+    mid = hsv[:, width * 3 // 8:width * 5 // 8]
+    vivid = cv2.inRange(mid, (0, 80, 160), (179, 255, 255))
+    minimum = max(24, int(width * height * 0.00045))
+    if cv2.countNonZero(vivid) < minimum:
+        return None
+    histogram = cv2.calcHist([mid], [0], vivid, [36], [0, 180]).ravel()
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, height // 48), max(3, height // 120)))
+    for index in np.argsort(histogram)[::-1][:3]:
+        if histogram[index] < minimum / 4:
+            break
+        hue = int(index) * 5 + 2
+        mask = cv2.inRange(hsv, (max(0, hue-11), 73, 150), (min(179, hue+11), 255, 255))
+        if hue < 11 or hue + 11 >= 180:
+            other = hue + 180 if hue < 11 else hue - 180
+            mask |= cv2.inRange(hsv, (max(0, other-11), 73, 150), (min(179, other+11), 255, 255))
+        joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        contours = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+            x, y, w, h = cv2.boundingRect(contour)
+            if not (max(12, height * .023) <= h <= height * .1 and 1.35*h <= w <= .96*width):
+                continue
+            if abs(x + w / 2 - width / 2) > width * .052:
+                continue
+            band = mask[y:y+h, x:x+w]
+            fill = cv2.countNonZero(band) / (w * h)
+            if not .1 <= fill <= .56:
+                continue
+            # Outlines surround light glyphs. A solid rectangle, an icon or
+            # a coloured progress bar is not a row of captions.
+            light = cv2.inRange(hsv[y:y+h, x:x+w], (0, 0, 195), (179, 72, 255))
+            inside = cv2.morphologyEx(band, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+            if cv2.countNonZero(inside & light) < .045 * w * h:
+                continue
+            pad = max(3, int(h * .12))
+            return region[max(0, y-pad):y+h+pad, max(0, x-pad):x+w+pad]
+    return None
+
+
 def _subtitle_line_crops(frame: np.ndarray) -> list[np.ndarray]:
     """Locate one or two likely subtitle rows in the lower part of a frame."""
     height, width = frame.shape[:2]
@@ -72,8 +120,11 @@ def _subtitle_line_crops(frame: np.ndarray) -> list[np.ndarray]:
     if region.size == 0:
         return []
 
-    brightness = np.max(region, axis=2)
-    mask = np.where(brightness >= 70, 255, 0).astype(np.uint8)
+    outlined = _outlined_subtitle(frame)
+    if outlined is not None:
+        return [outlined]
+    # A bright table covering the whole lower third is not a text line.
+    mask = cv2.bitwise_not(cv2.inRange(region, (0, 0, 0), (69, 69, 69)))
     mask = cv2.morphologyEx(
         mask,
         cv2.MORPH_CLOSE,
@@ -85,7 +136,7 @@ def _subtitle_line_crops(frame: np.ndarray) -> list[np.ndarray]:
     candidates: list[tuple[int, int, int, int, np.ndarray]] = []
     for y1, y2 in row_runs:
         line_height = y2 - y1
-        if line_height < max(12, int(height * 0.012)):
+        if not max(12, int(height * 0.012)) <= line_height <= height * .18:
             continue
         band = mask[y1:y2]
         col_threshold = max(2, int(line_height * 0.05))
@@ -127,13 +178,25 @@ def _subtitle_line_crops(frame: np.ndarray) -> list[np.ndarray]:
 
 
 def _visual_signature(image: np.ndarray) -> np.ndarray:
-    brightness = np.max(image, axis=2)
-    mask = np.where(brightness >= 70, 255, 0).astype(np.uint8)
-    return cv2.resize(mask, (128, 32), interpolation=cv2.INTER_AREA) >= 96
+    # A brightness mask alone collapses outlined white-on-white slides to
+    # the same all-white key, even when every character has changed.
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (0, 73, 150), (179, 255, 255))
+    if cv2.countNonZero(mask) < .04 * mask.size:
+        mask = cv2.inRange(hsv, (0, 0, 70), (179, 255, 255))
+    return cv2.resize(mask, (192, 32), interpolation=cv2.INTER_AREA) >= 110
 
 
 def _signature_distance(left: np.ndarray, right: np.ndarray) -> float:
-    return float(np.count_nonzero(left != right) / left.size)
+    changed = left != right
+    overall = np.count_nonzero(changed) / left.size
+    if overall < .003 or overall >= .1:
+        return float(overall)
+    # A one-digit change can affect under 1% of a long caption. Check short
+    # vertical strips too, so a new number reaches OCR before text merging.
+    strips = changed.reshape(left.shape[0], -1, 8)
+    peak = np.count_nonzero(strips, axis=(0, 2)).max() / (left.shape[0] * 8)
+    return float(max(overall, peak / 2))
 
 
 def merge_ocr_lines(lines: Iterable[OCRLine]) -> list[OCRLine]:
@@ -149,20 +212,27 @@ def merge_ocr_lines(lines: Iterable[OCRLine]) -> list[OCRLine]:
             continue
 
         previous = merged[-1]
+        if line.timestamp - previous.timestamp > 4:
+            merged.append(line)
+            continue
         if line.text == previous.text:
             if line.score > previous.score:
-                merged[-1] = line
+                merged[-1] = OCRLine(previous.timestamp, line.text, line.score)
             continue
 
         similarity = SequenceMatcher(None, previous.text, line.text).ratio()
-        if previous.text in line.text and line.timestamp - previous.timestamp <= 4:
-            merged[-1] = line
+        if line.text.startswith(previous.text):
+            if previous.text[-1].isdigit() and line.text[len(previous.text)].isdigit():
+                merged.append(line)
+            else:
+                merged[-1] = OCRLine(previous.timestamp, line.text, line.score)
             continue
-        if line.text in previous.text and line.timestamp - previous.timestamp <= 4:
+        if previous.text.startswith(line.text) and not re.search(r"[\d零一二三四五六七八九十两不无没别非勿未]", previous.text[len(line.text):]):
             continue
-        if similarity >= 0.88 and line.timestamp - previous.timestamp <= 4:
+        critical = r"[\d零一二三四五六七八九十两不无没别非勿未]"
+        if similarity >= 0.88 and re.findall(critical, previous.text) == re.findall(critical, line.text):
             if len(line.text) > len(previous.text) or line.score > previous.score:
-                merged[-1] = line
+                merged[-1] = OCRLine(previous.timestamp, line.text, line.score)
             continue
 
         max_overlap = min(len(previous.text), len(line.text), 16)
@@ -186,7 +256,11 @@ class LocalOCREngine:
     def __init__(self) -> None:
         from rapidocr import RapidOCR
 
-        self.engine = RapidOCR(params={"Global.log_level": "warning"})
+        self.engine = RapidOCR(params={
+            "Global.log_level": "warning",
+            "EngineConfig.onnxruntime.intra_op_num_threads": 3,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        })
 
     def recognize_line(self, image: np.ndarray) -> OCRLine | None:
         result = self.engine(
@@ -202,7 +276,7 @@ class LocalOCREngine:
             return None
         text = _normalize_text("".join(texts))
         score = float(sum(scores) / len(scores)) if scores else 0.0
-        if len(text) < 2 or score < 0.65:
+        if len(text) < 2 or score < 0.65 or not any(c.isalnum() for c in text):
             return None
         return OCRLine(0.0, text, round(score, 5))
 
@@ -236,14 +310,17 @@ def extract_video_subtitles(
     frame_index = 0
     sampled_frames = 0
     ocr_frames = 0
-    signatures: deque[np.ndarray] = deque(maxlen=8)
+    signatures: list[np.ndarray] = []
     found: list[OCRLine] = []
     try:
         while True:
-            ok, frame = capture.read()
-            if not ok:
+            if not capture.grab():
                 break
             if frame_index % step != 0:
+                frame_index += 1
+                continue
+            ok, frame = capture.retrieve()
+            if not ok:
                 frame_index += 1
                 continue
             sampled_frames += 1
@@ -251,19 +328,18 @@ def extract_video_subtitles(
             report("ocr", timestamp, duration, "seconds")
             frame_index += 1
             crops = _subtitle_line_crops(frame)
-            for crop in crops:
-                signature = _visual_signature(crop)
-                if signatures and min(
-                    _signature_distance(signature, old) for old in signatures
-                ) < change_threshold:
+            current = [_visual_signature(crop) for crop in crops]
+            for crop, signature in zip(crops, current):
+                if any(_signature_distance(signature, old) < change_threshold for old in signatures):
                     continue
-                signatures.append(signature)
                 recognized = ocr.recognize_line(crop)
                 ocr_frames += 1
                 if recognized is not None:
                     found.append(
                         OCRLine(timestamp, recognized.text, recognized.score)
                     )
+            # A repeated line after a gap or an intervening cue is real.
+            signatures = current
     finally:
         capture.release()
 

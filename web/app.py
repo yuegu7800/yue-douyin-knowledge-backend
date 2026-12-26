@@ -333,7 +333,7 @@ def api_health():
         {
             "success": True,
             "service_id": "yue-douyin-knowledge-backend",
-            "service_version": "1.2.1",
+            "service_version": "1.3.0",
             "extraction_jobs": True,
             "api_key_configured": True,
             "engine": "local",

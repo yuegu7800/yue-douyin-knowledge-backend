@@ -2,15 +2,21 @@
 
 **探知 · Source Scout 的本地服务**。配合 [Obsidian 插件](https://github.com/yuegu7800/yue-douyin-knowledge)，按关键词查找抖音作品，处理分享链接，提取有时间点的字幕、语音转写和按页排列的图文。[先看操作演示](https://yuegu7800.github.io/yue-douyin-knowledge/#tour)。
 
-**[下载 Windows 服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.2.1/yue-douyin-knowledge-backend-1.2.1.zip)** · [本次更新](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/tag/1.2.1) · [安装插件](https://community.obsidian.md/plugins/yue-douyin-knowledge) · [来源及授权](NOTICE.md)
+**[下载 Windows 服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.3.0/yue-douyin-knowledge-backend-1.3.0.zip)** · [本次更新](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/tag/1.3.0) · [安装插件](https://community.obsidian.md/plugins/yue-douyin-knowledge) · [来源及授权](NOTICE.md)
 
 先启动服务，再到探知的「收集」粘贴分享链接，或在「发现」输入关键词查找。选中作品后再提取。在线查询需要 Chrome，可能遇到本人验证或空结果。只在库里读写、导入字幕文件无需启动服务。
 
 The companion for [Source Scout](https://github.com/yuegu7800/yue-douyin-knowledge) supports Douyin search, caption and speech extraction, and ordered image posts. On Windows install 64-bit Python 3.11+, FFmpeg and Chrome, extract the service ZIP, run `setup-windows.bat` once, then start `run-web.bat` and keep it running. Use `http://127.0.0.1:5051` in the plugin.
 
-## 1.2.1 长视频后台提取
+## 1.3.0 字幕识别与语音回退
 
-使用配套插件 1.2.1，点「提取入库」即可。服务会继续处理超过十分钟的作品。可以关闭插件面板，请保持本地服务运行。重开原库后，探知会自动接收已提交的任务。升级前先让旧任务完成，再停止旧服务。启动新版服务后，点探知右上角的连接状态，确认显示「支持后台提取」。
+- 改进浅色背景上的描边字幕识别。多行字幕只改了一个数字，或同一句隔了一段时间再次出现时，会尽量保留变化。
+- 自动提取遇到长片只有零星标题、字幕覆盖不足时，会尝试本机语音转写。只想读画面文字仍可选择「只读字幕」。
+- 配套插件新增[整理单篇笔记](https://github.com/yuegu7800/yue-douyin-knowledge/blob/1.3.0/docs/GUIDE.md#整理单篇笔记)。已有 Markdown 可直接用插件和自己的兼容模型整理。`5051` 是提取服务端口，模型地址需要另填。
+
+## 长视频后台提取
+
+使用配套插件 1.2.1 或更新版本，点「提取入库」即可。服务会继续处理超过十分钟的作品。可以关闭插件面板，请保持本地服务运行。重开原库后，探知会自动接收已提交的任务。升级前先让旧任务完成，再停止旧服务。启动新版服务后，点探知右上角的连接状态，确认显示「支持后台提取」。
 
 ## 1.2.0 的搜索与链接改进
 
@@ -21,13 +27,13 @@ The companion for [Source Scout](https://github.com/yuegu7800/yue-douyin-knowled
 ## Windows 快速开始
 
 1. 准备 64 位 Python 3.11 或更高版本，包含 `py` 启动器。搜索建议安装 Google Chrome。安装 [FFmpeg](https://ffmpeg.org/) 后重新打开终端。也可以使用 `winget install --id Gyan.FFmpeg -e`。
-2. [下载服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.2.1/yue-douyin-knowledge-backend-1.2.1.zip) 并解压到新目录。运行 `setup-windows.bat` 创建虚拟环境并安装依赖。首次使用语音模型时可能需要联网下载。
+2. [下载服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.3.0/yue-douyin-knowledge-backend-1.3.0.zip) 并解压到新目录。运行 `setup-windows.bat` 创建虚拟环境并安装依赖。首次使用语音模型时可能需要联网下载。
 3. 在 Obsidian 的当前库安装并启用 [Source Scout](https://community.obsidian.md/plugins/yue-douyin-knowledge)。双击 **run-web.bat**，保持终端运行。按 `Ctrl + P` 搜「抖音」，在面板右上角检查连接、服务版本和依赖。
 4. 从旧版升级时先停止自己运行的旧服务。保留旧目录和设置，确认插件与新服务使用相同的端口。旧版可能仍指向 `5050`。
 
 ### 可选的多库启动器
 
-通过 Windows PowerShell 运行 `.\launch-yue-douyin-knowledge.ps1`，选择目标库，点「开始收集」或「回看笔记」。后者不会启动提取进程。
+通过 Windows PowerShell 运行 `.\launch-yue-douyin-knowledge.ps1`，选择目标库，点「开始收集」或「回看笔记」。后者不会启动提取进程。列表只显示在 Obsidian 注册过且路径仍然存在的库。找不到时，先在 Obsidian 中打开该库，或使用 `-VaultPath` 指定目标目录。
 
 如果目标库尚未安装插件，解压[插件安装包](https://github.com/yuegu7800/yue-douyin-knowledge/releases/latest)，将两个文件夹并排放置。若已通过社区插件安装，保留库内的插件目录即可。
 
@@ -75,7 +81,7 @@ The companion for [Source Scout](https://github.com/yuegu7800/yue-douyin-knowled
 
 | 模式 | 视频处理 |
 | --- | --- |
-| `auto` | 优先 RapidOCR 读取画面字幕。字幕不足时改用 FFmpeg 和本地 faster-whisper |
+| `auto` | 优先 RapidOCR 读取画面字幕。长片仅零星几个画面有文字时，改用 FFmpeg 和本地 faster-whisper |
 | `ocr` | 只读画面字幕 |
 | `asr` | 直接转写语音，适合无字幕口播 |
 | `compare` | 对齐相近的字幕与语音，只报告差异。缺少一路时尽量保留另一路 |
