@@ -12,6 +12,8 @@ from typing import Iterable
 import cv2
 import numpy as np
 
+from script.progress import report
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -229,6 +231,7 @@ def extract_video_subtitles(
         raise RuntimeError(f"无法打开视频进行字幕识别: {video_path}")
 
     fps = float(capture.get(cv2.CAP_PROP_FPS) or 25.0)
+    duration = float(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / fps
     step = max(1, int(round(fps / max(sample_fps, 0.1))))
     frame_index = 0
     sampled_frames = 0
@@ -245,6 +248,7 @@ def extract_video_subtitles(
                 continue
             sampled_frames += 1
             timestamp = frame_index / fps
+            report("ocr", timestamp, duration, "seconds")
             frame_index += 1
             crops = _subtitle_line_crops(frame)
             for crop in crops:

@@ -10,6 +10,7 @@ from typing import Callable, TypeVar
 
 from script.audio_extractor import FFmpegNotFoundError, extract_audio
 from script.config import Settings
+from script.progress import report
 from script.crosscheck import crosscheck
 from script.douyin_resolver import DouyinContentMeta, resolve_douyin_share
 from script.downloader import download_file
@@ -34,6 +35,7 @@ def _run_stage(
     *,
     retryable: bool = False,
 ) -> T:
+    report(stage)
     LOGGER.info(
         "pipeline.stage.started",
         extra={"event": "stage.started", "stage": stage},
@@ -91,6 +93,7 @@ def _write_transcript_files(
     source_details: dict | None = None,
     extra_files: dict[str, str] | None = None,
 ) -> None:
+    report("save")
     transcript_path = out_dir / "transcript.txt"
     transcript_json_path = out_dir / "transcript_segments.json"
     meta_path = out_dir / "meta.json"
@@ -177,6 +180,7 @@ def _process_image_note(
     segments: list[dict] = []
     ocr_lines: list[str] = []
     try:
+        report("image_ocr", 0, len(image_paths), "pages")
         ocr = LocalOCREngine()
         for image_index, image_path in enumerate(image_paths, start=1):
             try:
@@ -185,6 +189,8 @@ def _process_image_note(
                 # One corrupt page must not suppress all remaining pages.
                 LOGGER.warning("Image OCR unavailable on page %d", image_index, exc_info=True)
                 continue
+            finally:
+                report("image_ocr", image_index, len(image_paths), "pages")
             for line in lines:
                 text = to_simplified_chinese(line.text).strip()
                 if text:

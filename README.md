@@ -2,13 +2,17 @@
 
 **探知 · Source Scout 的本地服务**。配合 [Obsidian 插件](https://github.com/yuegu7800/yue-douyin-knowledge)，按关键词查找抖音作品，处理分享链接，提取有时间点的字幕、语音转写和按页排列的图文。[先看操作演示](https://yuegu7800.github.io/yue-douyin-knowledge/#tour)。
 
-**[下载 Windows 服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.2.0/yue-douyin-knowledge-backend-1.2.0.zip)** · [本次更新](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/tag/1.2.0) · [安装插件](https://community.obsidian.md/plugins/yue-douyin-knowledge) · [来源及授权](NOTICE.md)
+**[下载 Windows 服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.2.1/yue-douyin-knowledge-backend-1.2.1.zip)** · [本次更新](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/tag/1.2.1) · [安装插件](https://community.obsidian.md/plugins/yue-douyin-knowledge) · [来源及授权](NOTICE.md)
 
 先启动服务，再到探知的「收集」粘贴分享链接，或在「发现」输入关键词查找。选中作品后再提取。在线查询需要 Chrome，可能遇到本人验证或空结果。只在库里读写、导入字幕文件无需启动服务。
 
 The companion for [Source Scout](https://github.com/yuegu7800/yue-douyin-knowledge) supports Douyin search, caption and speech extraction, and ordered image posts. On Windows install 64-bit Python 3.11+, FFmpeg and Chrome, extract the service ZIP, run `setup-windows.bat` once, then start `run-web.bat` and keep it running. Use `http://127.0.0.1:5051` in the plugin.
 
-## 1.2.0 有哪些变化
+## 1.2.1 长视频后台提取
+
+使用配套插件 1.2.1，点「提取入库」即可。服务会继续处理超过十分钟的作品。可以关闭插件面板，请保持本地服务运行。重开原库后，探知会自动接收已提交的任务。升级前先让旧任务完成，再停止旧服务。启动新版服务后，点探知右上角的连接状态，确认显示「支持后台提取」。
+
+## 1.2.0 的搜索与链接改进
 
 - 列出搜索结果时优先使用作品编号、标题和作者。搜索结果不含播放地址时也能展示，选好后再提取。修复分享页含多个作品时可能选错内容的问题。
 - 抖音需要本人验证时，在探知的「发现」页点「在专用浏览器查找」。在弹出的官方页面完成验证。约两分钟内获得的结果会回到面板，关闭窗口即可结束。专用浏览器资料会保留在本机。平台仍可能不返回结果。
@@ -17,7 +21,7 @@ The companion for [Source Scout](https://github.com/yuegu7800/yue-douyin-knowled
 ## Windows 快速开始
 
 1. 准备 64 位 Python 3.11 或更高版本，包含 `py` 启动器。搜索建议安装 Google Chrome。安装 [FFmpeg](https://ffmpeg.org/) 后重新打开终端。也可以使用 `winget install --id Gyan.FFmpeg -e`。
-2. [下载服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.2.0/yue-douyin-knowledge-backend-1.2.0.zip) 并解压到新目录。运行 `setup-windows.bat` 创建虚拟环境并安装依赖。首次使用语音模型时可能需要联网下载。
+2. [下载服务 ZIP](https://github.com/yuegu7800/yue-douyin-knowledge-backend/releases/download/1.2.1/yue-douyin-knowledge-backend-1.2.1.zip) 并解压到新目录。运行 `setup-windows.bat` 创建虚拟环境并安装依赖。首次使用语音模型时可能需要联网下载。
 3. 在 Obsidian 的当前库安装并启用 [Source Scout](https://community.obsidian.md/plugins/yue-douyin-knowledge)。双击 **run-web.bat**，保持终端运行。按 `Ctrl + P` 搜「抖音」，在面板右上角检查连接、服务版本和依赖。
 4. 从旧版升级时先停止自己运行的旧服务。保留旧目录和设置，确认插件与新服务使用相同的端口。旧版可能仍指向 `5050`。
 
@@ -25,7 +29,7 @@ The companion for [Source Scout](https://github.com/yuegu7800/yue-douyin-knowled
 
 通过 Windows PowerShell 运行 `.\launch-yue-douyin-knowledge.ps1`，选择目标库，点「开始收集」或「回看笔记」。后者不会启动提取进程。
 
-如果目标库尚未安装插件，解压[插件安装包](https://github.com/yuegu7800/yue-douyin-knowledge/releases/download/1.2.0/yue-douyin-knowledge-1.2.0.zip)，将两个文件夹并排放置。若已通过社区插件安装，保留库内的插件目录即可。
+如果目标库尚未安装插件，解压[插件安装包](https://github.com/yuegu7800/yue-douyin-knowledge/releases/latest)，将两个文件夹并排放置。若已通过社区插件安装，保留库内的插件目录即可。
 
 ```text
 安装目录/
@@ -104,6 +108,8 @@ python -m unittest discover -s tests
 | --- | --- | --- |
 | GET | `/api/health` | 服务标识、版本、支持模式、依赖状态。不会预载语音模型 |
 | POST | `/api/video/info` | `url`，返回作品编号与元数据 |
+| POST | `/api/video/jobs` | 使用客户端生成的 32 位小写十六进制 `job_id` 提交 `url`、`model`、`transcript_mode` 和可选 `hotwords`。接受后立即返回 202。同一编号与参数重复提交只返回原任务。 |
+| POST | `/api/video/jobs/status` | 仅发送 `job_id`。返回 `state`、阶段、已用秒数、可用的进度。完成返回 `result`，失败返回 `failure`。 |
 | POST | `/api/video/extract` | `url`、`model`、`transcript_mode`、可选 `hotwords`、`keep_media`。返回 `text`、`segments`、`review`、`images` 和作品信息 |
 | POST | `/api/video/search` | `query`、`limit`，返回 `items`，可含时长与封面。专用窗口只能由本机用户主动发起 |
 | POST | `/api/video/related` | `url`、`limit`，返回 `items` |
@@ -114,9 +120,13 @@ python -m unittest discover -s tests
 - `SERVICE_BUSY` 表示有提取任务在进行。服务同一时间处理一个提取请求，稍后可以重试。
 - `DOUYIN_VERIFICATION_REQUIRED` 或 `DOUYIN_BROWSER_LOGIN_REQUIRED` 表示平台需要本人介入。也可以从官方页面复制公开作品链接，或先回看本库。
 - `pipeline_ready=false` 时先检查 FFmpeg 与 Whisper，再查看 `checks.rapidocr`。语音和 OCR 是独立能力。依赖可见并不保证模型已下载、可用或已登录。
-- 开始提取后若客户端超时，服务可能仍在工作。先等待当前任务完成，避免重复提交。
+- 后台任务接口只接受本机 JSON 请求，需有 `X-Source-Scout-Job: 1` 请求头。`/api/health` 中的 `extraction_jobs` 为 true 表示支持。单一进程同一时刻处理一个提取任务，同步和异步共用这个限制。
+- 插件短暂离线后可以查询原任务。服务重启可再次读取已完成结果。服务停止时正在提取的任务会标为 `JOB_INTERRUPTED`，需手动重试。
+- 同步接口仍保留供旧客户端使用。若这类请求超时，服务可能仍在工作，先检查输出再决定是否重新提交。
 
 ## 数据与许可
+
+为支持重新接收，后台任务在 `output/.jobs` 中保存任务编号、参数摘要、状态和提取结果或错误。此目录不通过 `/files/` 提供。新任务提交时至多每小时清理一次超过 7 天的任务记录。清理不影响作品输出目录、已入库笔记及其附件。
 
 结果保存在 `output/<作品ID>_<标题>/`。文案、时间段、元数据、图片和部分来源链接会留在本机。插件默认请求 `keep_media=false`，临时音视频用后清理。命令行 `--keep-media` 或视频单独导出会保留媒体。常规提取不会删除之前主动导出的独立文件。服务侧图文缓存与是否将图片写入库是两项独立行为。
 

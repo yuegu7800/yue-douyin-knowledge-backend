@@ -6,6 +6,8 @@ import re
 
 import zhconv
 
+from script.progress import report
+
 
 @dataclass
 class TranscriptResult:
@@ -76,7 +78,10 @@ def transcribe_audio(
 
     lines: list[str] = []
     segment_records: list[dict] = []
+    duration = float(getattr(info, "duration", 0) or 0)
+    report("transcribe", 0, duration, "seconds")
     for seg in segments_iter:
+        report("transcribe", seg.end, duration, "seconds")
         text = to_simplified_chinese(seg.text.strip())
         if not text:
             continue
